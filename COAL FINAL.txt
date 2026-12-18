@@ -1,0 +1,2868 @@
+; NOKIA-STYLE SNAKE - 32-BIT X86 MASM / WIN32
+; ASSEMBLE WITH ML.EXE (WIN32 TARGET), NOT ML64.EXE.
+; VISUAL STUDIO TARGET: DEBUG|WIN32 OR RELEASE|WIN32.
+; COAL LAB 1.VCXPROJ ADDS C:\IRVINE AND LINKS IRVINE32.LIB, USER32.LIB,
+; GDI32.LIB, AND KERNEL32.LIB.
+; VISUAL STUDIO X86 LINKER ENTRY POINT: MAIN@0
+
+.386
+option casemap:none
+
+; READING GUIDE
+; 1. MAIN        CREATES THE WINDOW AND RUNS THE MESSAGE LOOP.
+; 2. WNDPROC     HANDLES KEYBOARD, CLICKS, PAINT, AND TIMER MESSAGES.
+; 3. INITGAME    RESETS THE ARRAYS AND STARTS A RUN.
+; 4. UPDATESNAKE MOVES ONE GRID CELL AND CHECKS COLLISIONS.
+; 5. RENDERFRAME DRAWS THE MENU/BOARD/SNAKE INTO THE GDI BACK BUFFER.
+; GAME DATA USES DWORD VARIABLES AND PARALLEL X/Y SEGMENT ARRAYS, AS IN THE
+; LAB EXERCISES. IRVINE32 SUPPLIES RANDOMNESS; WIN32/GDI SUPPLIES THE GUI.
+; READING MASM: PROC/ENDP MARK A PROCEDURE; INVOKE CALLS A DECLARED API;
+; DWORD IS A 32-BIT VALUE; ADDR PASSES AN ADDRESS; EQU DEFINES A CONSTANT.
+; THE SOURCE STAYS IN ONE FILE: DECLARATIONS, STARTUP, GAME LOGIC, DRAWING,
+; RENDERER, AND FINALLY THE WINDOW-MESSAGE HANDLER.
+;
+; IRVINE32.INC SETS THE X86 FLAT/STDCALL MODEL AND STACK FOR THIS SOURCE FILE.
+INCLUDE Irvine32.inc
+
+; ==================== WIN32 GUI API DECLARATIONS ====================
+; THESE DECLARATIONS TELL MASM THE ARGUMENT TYPES FOR WINDOWS FUNCTIONS.
+GetModuleHandleA PROTO :DWORD
+GetProcAddress PROTO :DWORD,:DWORD
+AdjustWindowRect PROTO :DWORD,:DWORD,:DWORD
+KillTimer PROTO :DWORD,:DWORD
+RegisterClassExA PROTO :DWORD
+CreateWindowExA PROTO :DWORD,:DWORD,:DWORD,:DWORD,:SDWORD,:SDWORD,:SDWORD,:SDWORD,:DWORD,:DWORD,:DWORD,:DWORD
+DefWindowProcA PROTO :DWORD,:DWORD,:DWORD,:DWORD
+ShowWindow PROTO :DWORD,:DWORD
+UpdateWindow PROTO :DWORD
+GetMessageA PROTO :DWORD,:DWORD,:DWORD,:DWORD
+TranslateMessage PROTO :DWORD
+DispatchMessageA PROTO :DWORD
+PostQuitMessage PROTO :DWORD
+LoadCursorA PROTO :DWORD,:DWORD
+BeginPaint PROTO :DWORD,:DWORD
+EndPaint PROTO :DWORD,:DWORD
+InvalidateRect PROTO :DWORD,:DWORD,:DWORD
+SetTimer PROTO :DWORD,:DWORD,:DWORD,:DWORD
+CreateCompatibleDC PROTO :DWORD
+CreateCompatibleBitmap PROTO :DWORD,:DWORD,:DWORD
+SelectObject PROTO :DWORD,:DWORD
+DeleteObject PROTO :DWORD
+DeleteDC PROTO :DWORD
+BitBlt PROTO :DWORD,:SDWORD,:SDWORD,:SDWORD,:SDWORD,:DWORD,:SDWORD,:SDWORD,:DWORD
+CreateSolidBrush PROTO :DWORD
+FillRect PROTO :DWORD,:DWORD,:DWORD
+Ellipse PROTO :DWORD,:SDWORD,:SDWORD,:SDWORD,:SDWORD
+GetStockObject PROTO :DWORD
+SetDCBrushColor PROTO :DWORD,:DWORD
+SaveDC PROTO :DWORD
+RestoreDC PROTO :DWORD,:SDWORD
+IntersectClipRect PROTO :DWORD,:SDWORD,:SDWORD,:SDWORD,:SDWORD
+SetBkMode PROTO :DWORD,:SDWORD
+TextOutA PROTO :DWORD,:SDWORD,:SDWORD,:DWORD,:SDWORD
+CreateFontA PROTO :SDWORD,:SDWORD,:SDWORD,:SDWORD,:SDWORD,:DWORD,:DWORD,:DWORD,:DWORD,:DWORD,:DWORD,:DWORD,:DWORD,:DWORD
+
+; ==================== WIN32 GUI CONSTANTS ====================
+; NAMED VALUES MAKE WINDOWS MESSAGES, STYLES, AND DRAWING OPTIONS READABLE.
+WINDOW_STYLE            EQU 00CF0000h
+WS_VISIBLE              EQU 10000000h
+CW_USEDEFAULT           EQU 80000000h
+SW_SHOW                 EQU 5
+WM_DESTROY              EQU 2
+WM_PAINT                EQU 0Fh
+WM_SIZE                 EQU 5
+WM_KEYDOWN              EQU 100h
+WM_TIMER                EQU 113h
+WM_ERASEBKGND           EQU 14h
+WM_LBUTTONDOWN          EQU 201h
+IDC_ARROW               EQU 32512
+SRCCOPY                 EQU 00CC0020h
+TRANSPARENT             EQU 1
+DC_BRUSH                EQU 18
+NULL_PEN                EQU 8
+WHITE_BRUSH             EQU 0
+BLACK_BRUSH             EQU 4
+BONUS_MS                EQU 5000
+VK_LEFT                 EQU 25h
+VK_UP                   EQU 26h
+VK_RIGHT                EQU 27h
+VK_DOWN                 EQU 28h
+
+; ---- GAME CONSTANTS ----
+; GRID SIZE AND NAMED STATE/DIRECTION VALUES USED THROUGHOUT THE GAME.
+COLS                    EQU 32
+ROWS                    EQU 24
+MAXSEG                  EQU (COLS*ROWS)
+
+TIMER_ID                EQU 1
+FRAME_MS                EQU 16
+
+STATE_MENU              EQU 0
+STATE_PLAYING           EQU 1
+STATE_PAUSED            EQU 2
+STATE_GAMEOVER          EQU 3
+STATE_SPLASH            EQU 4
+STATE_OPTIONS           EQU 5               ; MENU SUB-PAGE FOR SPEED AND SCORE SETTINGS
+DEATH_NONE              EQU 0
+DEATH_WALL              EQU 1
+DEATH_OBSTACLE          EQU 2
+DEATH_SELF              EQU 3
+DEATH_CLEAR             EQU 4
+LEVEL_WRAP              EQU 1
+LEVEL_WALL              EQU 2
+LEVEL_PATTERN           EQU 3
+LEVEL_GOLD              EQU 4
+DIR_UP                  EQU 0
+DIR_RIGHT               EQU 1
+DIR_DOWN                EQU 2
+DIR_LEFT                EQU 3
+
+; ==================== WIN32 GUI STRUCTURES (32-BIT LAYOUT) ====================
+; THESE FIELD LAYOUTS MATCH THE X86 STRUCTURES EXPECTED BY THE WINDOWS API.
+RECT STRUCT
+    left                SDWORD ?
+    top                 SDWORD ?
+    right               SDWORD ?
+    bottom              SDWORD ?
+RECT ENDS
+
+POINT STRUCT
+    x                   SDWORD ?
+    y                   SDWORD ?
+POINT ENDS
+
+PAINTSTRUCT STRUCT
+    hdc                 DWORD ?
+    fErase              DWORD ?
+    rcPaint             RECT <>
+    fRestore            DWORD ?
+    fIncUpdate          DWORD ?
+    rgbReserved         BYTE 32 DUP(?)
+PAINTSTRUCT ENDS
+
+WNDCLASSEX STRUCT
+    cbSize              DWORD ?
+    style               DWORD ?
+    lpfnWndProc         DWORD ?
+    cbClsExtra          SDWORD ?
+    cbWndExtra          SDWORD ?
+    hInstance           DWORD ?
+    hIcon               DWORD ?
+    hCursor             DWORD ?
+    hbrBackground       DWORD ?
+    lpszMenuName        DWORD ?
+    lpszClassName       DWORD ?
+    hIconSm             DWORD ?
+WNDCLASSEX ENDS
+
+MSG STRUCT
+    hwnd                DWORD ?
+    message             DWORD ?
+    wParam              DWORD ?
+    lParam              DWORD ?
+    time                DWORD ?
+    pt                  POINT <>
+MSG ENDS
+
+; ==================== GAME AND GUI PROCEDURE DECLARATIONS ====================
+; DECLARE PROCEDURES BEFORE USE SO INVOKE CAN CHECK ARGUMENT LISTS.
+WndProc PROTO :DWORD,:DWORD,:DWORD,:DWORD
+WinCloseHandle PROTO :DWORD
+WinReadFile PROTO :DWORD,:DWORD,:DWORD,:DWORD,:DWORD
+WinWriteFile PROTO :DWORD,:DWORD,:DWORD,:DWORD,:DWORD
+WinExitProcess PROTO :DWORD
+WinSetTextColor PROTO :DWORD,:DWORD
+InitGame PROTO
+LoadHighScore PROTO
+SaveHighScore PROTO
+ResetHighScore PROTO
+SpawnFood PROTO
+SpawnBonusFruit PROTO
+UpdateBonusTimer PROTO
+UpdateSnake PROTO
+SnapshotSnake PROTO
+UpdateLayout PROTO
+IsObstacle PROTO :DWORD,:DWORD
+RenderFrame PROTO :DWORD
+DrawCell PROTO :DWORD,:DWORD,:DWORD,:DWORD
+DrawWallRun PROTO :DWORD,:DWORD,:DWORD,:DWORD,:DWORD
+RenderPattern PROTO :DWORD,:DWORD
+DrawSnakeSegment PROTO :DWORD,:DWORD,:DWORD,:DWORD,:DWORD
+DrawSnakeLink PROTO :DWORD,:DWORD,:DWORD,:DWORD,:DWORD,:DWORD,:DWORD,:DWORD,:DWORD,:DWORD
+DrawSnakeHead PROTO :DWORD
+DrawSnakeEye PROTO :DWORD,:DWORD,:DWORD,:DWORD,:DWORD,:DWORD
+DrawNumber PROTO :DWORD,:DWORD,:DWORD,:DWORD
+DrawMenuOption PROTO :DWORD,:DWORD,:DWORD,:DWORD,:DWORD
+SetGameSpeed PROTO
+RenderGoldMaze PROTO :DWORD,:DWORD
+
+.data
+; ==================== GUI TEXT, GAME STATE, AND GRID STORAGE ====================
+; CONSTANT TEXT FOR MENUS/HUD AND THE FILENAME USED FOR THE SAVED HIGH SCORE.
+className       BYTE "SnakeIoClass",0
+fontName        BYTE "Arial",0
+gdiModuleName   BYTE "gdi32.dll",0
+gdiTextColorName BYTE "SetTextColor",0
+windowTitle     BYTE "SNAKE.io",0
+menuLine1       BYTE "SNAKE.io",0
+menuSubtitle    BYTE "CHOOSE YOUR CHALLENGE",0
+optionWrap      BYTE "01   BORDERLESS RUN",0
+optionBorder    BYTE "02   CLASSIC BORDER",0
+optionPattern   BYTE "03   PATTERN MAZE",0
+optionGold      BYTE "04   GOLD MAZE",0
+optionGoldLocked BYTE "04   GOLD MAZE  (HIGH SCORE 50 TO UNLOCK)",0
+startLabel      BYTE "START GAME",0
+optionsLabel    BYTE "OPTIONS",0
+menuFooter      BYTE "SELECT 1 / 2 / 3 / 4     ENTER: PLAY     O: OPTIONS",0
+optionsTitle    BYTE "OPTIONS",0
+optionsSubtitle BYTE "CHANGE SPEED OR RESET YOUR HIGH SCORE",0
+speedLabel      BYTE "SNAKE SPEED (1 = SLOW, 5 = FAST)",0
+minusLabel      BYTE "-",0
+plusLabel       BYTE "+",0
+resetHighLabel  BYTE "RESET HIGH SCORE",0
+backMenuLabel   BYTE "BACK TO MAIN MENU",0
+optionsFooter   BYTE "LEFT/RIGHT: SPEED     X: RESET     ESC: BACK",0
+splashTitle     BYTE "SNAKE.io",0
+splashLoading   BYTE "LOADING...",0
+highScoreFile   BYTE "snake_highscore.dat",0
+bonusLabel      BYTE "BIG FRUIT:",0
+secondsLabel    BYTE "s",0
+pauseLine       BYTE "PAUSED     P/ESC: RESUME     M: MAIN MENU",0
+gameOverTitle  BYTE "GAME OVER",0
+boardClearTitle BYTE "BOARD CLEARED!",0
+gameOverHelp   BYTE "ENTER/R: RESTART    M: MENU",0
+causeWallText   BYTE "CAUSE: OUTER WALL",0
+causeObstacleText BYTE "CAUSE: OBSTACLE",0
+causeSelfText  BYTE "CAUSE: SELF COLLISION",0
+causeClearText BYTE "NO OPEN FOOD CELLS LEFT",0
+levelLabels     BYTE "WRAP",0,"BORDER",0,"PATTERN",0,"GOLD MAZE",0
+scoreLabel     BYTE "SCORE:",0
+highLabel      BYTE "HIGH:",0
+levelLabel     BYTE "LEVEL:",0
+
+hInstance       DWORD 0
+hWindow         DWORD 0
+pGdiSetTextColor DWORD 0
+
+; CURRENT SCREEN, ACTIVE LEVEL, SCORE, AND OTHER SMALL GAME-STATE VALUES.
+gameState       DWORD STATE_SPLASH
+gameOverReason  DWORD DEATH_NONE
+gameLevel       DWORD LEVEL_WRAP
+score           DWORD 0
+regularBites    DWORD 0
+highScore       DWORD 0
+speedLevel      DWORD 3
+tickMs          DWORD 80
+snakeLen        DWORD 4
+direction       DWORD DIR_RIGHT
+queuedDirection DWORD DIR_RIGHT
+foodX           DWORD 16
+foodY           DWORD 12
+bonusFruitActive DWORD 0
+bonusFruitX     DWORD 0
+bonusFruitY     DWORD 0
+bonusUntil      DWORD 0
+spawnBonusPending DWORD 0
+turnPending     DWORD 0
+clientW         DWORD 700
+clientH         DWORD 640
+cellSize        DWORD 20
+boardX          DWORD 30
+boardY          DWORD 110
+boardW          DWORD 640
+boardH          DWORD 480
+; PIXEL POSITIONS AND SIZES ARE RECALCULATED WHENEVER THE WINDOW IS RESIZED.
+menuLeft        DWORD 88
+menuTop         DWORD 0
+; PARALLEL ARRAYS HOLD THE LOGICAL GRID COORDINATE OF EVERY SNAKE SEGMENT.
+; INDEX 0 IS THE HEAD; LATER INDEXES GO TOWARD THE TAIL. EACH ITEM IS DWORD.
+snakeX          DWORD MAXSEG DUP(?)
+snakeY          DWORD MAXSEG DUP(?)
+prevSnakeX      DWORD MAXSEG DUP(?)
+prevSnakeY      DWORD MAXSEG DUP(?)
+renderSnakeX    DWORD MAXSEG DUP(?) ; PIXEL X COMPUTED FOR SMOOTH DISPLAY
+renderSnakeY    DWORD MAXSEG DUP(?) ; PIXEL Y COMPUTED FOR SMOOTH DISPLAY
+lastStep        DWORD 0
+prevSnakeLen    DWORD 0
+
+.data?
+; ==================== WIN32 GUI STRUCTURE STORAGE ====================
+; WIN32 FILLS THESE STRUCTURES DURING WINDOW CREATION AND PAINTING.
+wc              WNDCLASSEX <>
+msg             MSG <>
+ps              PAINTSTRUCT <>
+
+.code
+
+; ==================== GUI STARTUP AND WINDOWS MESSAGE LOOP ====================
+; MAIN CREATES THE WINDOW, STARTS THE TIMER, AND DISPATCHES WINDOWS MESSAGES.
+main PROC
+    LOCAL windowRect:RECT, windowWidth:DWORD, windowHeight:DWORD
+    INVOKE LoadHighScore
+    ; RESOLVE GDI'S SETTEXTCOLOR BY ADDRESS BECAUSE IRVINE32 DEFINES A
+    ; DIFFERENT CONSOLE PROCEDURE WITH THE SAME NAME.
+    INVOKE GetModuleHandleA, ADDR gdiModuleName
+    INVOKE GetProcAddress, eax, ADDR gdiTextColorName
+    mov pGdiSetTextColor, eax
+    INVOKE GetModuleHandleA, NULL
+    mov hInstance, eax
+
+    mov wc.cbSize, SIZEOF WNDCLASSEX
+    mov wc.style, 3                    ; CS_HREDRAW | CS_VREDRAW
+    mov wc.lpfnWndProc, OFFSET WndProc
+    mov wc.cbClsExtra, 0
+    mov wc.cbWndExtra, 0
+    mov eax, hInstance
+    mov wc.hInstance, eax
+    mov wc.hIcon, 0
+    INVOKE LoadCursorA, NULL, IDC_ARROW
+    mov wc.hCursor, eax
+    mov wc.hbrBackground, 0            ; WE PAINT EVERY PIXEL OURSELVES.
+    mov wc.lpszMenuName, 0
+    mov wc.lpszClassName, OFFSET className
+    mov wc.hIconSm, 0
+    INVOKE RegisterClassExA, ADDR wc
+
+    mov windowRect.left, 0
+    mov windowRect.top, 0
+    mov windowRect.right, 700
+    mov windowRect.bottom, 640
+    INVOKE AdjustWindowRect, ADDR windowRect, WINDOW_STYLE, 0
+    mov eax, windowRect.right
+    sub eax, windowRect.left
+    mov windowWidth, eax
+    mov eax, windowRect.bottom
+    sub eax, windowRect.top
+    mov windowHeight, eax
+    INVOKE CreateWindowExA, 0, ADDR className, ADDR windowTitle, \
+        WINDOW_STYLE OR WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, \
+        windowWidth, windowHeight, NULL, NULL, hInstance, NULL
+    mov hWindow, eax
+    test eax, eax
+    jz start_fail
+    INVOKE ShowWindow, hWindow, SW_SHOW
+    INVOKE UpdateWindow, hWindow
+    INVOKE SetTimer, hWindow, TIMER_ID, 1200, NULL
+
+message_loop:
+    INVOKE GetMessageA, ADDR msg, NULL, 0, 0
+    cmp eax, 0
+    jle start_exit
+    INVOKE TranslateMessage, ADDR msg
+    INVOKE DispatchMessageA, ADDR msg
+    jmp message_loop
+
+start_fail:
+    INVOKE WinExitProcess, 1
+start_exit:
+    INVOKE WinExitProcess, 0
+    ret
+main ENDP
+
+; SMALL WRAPPERS KEEP THE WIN32 CALL ARGUMENTS VISIBLE, WHILE IRVINE32'S
+; SMALLWIN INCLUDE DECLARES THESE API NAMES WITHOUT PARAMETER LISTS.
+WinCloseHandle PROC fileHandle:DWORD
+    ; THIN WRAPPERS KEEP WIN32 ARGUMENT ORDER EXPLICIT WHILE AVOIDING DUPLICATE
+    ; PROTOTYPE CONFLICTS WITH DECLARATIONS BROUGHT IN BY IRVINE32.INC.
+    push fileHandle
+    call CloseHandle
+    ret
+WinCloseHandle ENDP
+
+WinReadFile PROC fileHandle:DWORD, bufferPtr:DWORD, byteCount:DWORD, bytesDonePtr:DWORD, overlappedPtr:DWORD
+    push overlappedPtr
+    push bytesDonePtr
+    push byteCount
+    push bufferPtr
+    push fileHandle
+    call ReadFile
+    ret
+WinReadFile ENDP
+
+WinWriteFile PROC fileHandle:DWORD, bufferPtr:DWORD, byteCount:DWORD, bytesDonePtr:DWORD, overlappedPtr:DWORD
+    push overlappedPtr
+    push bytesDonePtr
+    push byteCount
+    push bufferPtr
+    push fileHandle
+    call WriteFile
+    ret
+WinWriteFile ENDP
+
+WinExitProcess PROC exitCode:DWORD
+    push exitCode
+    call ExitProcess
+    ret
+WinExitProcess ENDP
+
+; ==================== GDI TEXT-COLOR HELPER ====================
+; CALL THE GDI VERSION OF SETTEXTCOLOR, NOT IRVINE32'S CONSOLE ROUTINE.
+WinSetTextColor PROC hdc:DWORD, colorValue:DWORD
+    mov eax, pGdiSetTextColor
+    test eax, eax
+    jz win_text_color_done
+    push colorValue
+    push hdc
+    call eax
+win_text_color_done:
+    ret
+WinSetTextColor ENDP
+
+; ==================== GUI RESIZE AND BOARD LAYOUT ====================
+; RECALCULATE A CENTERED CELL GRID AFTER EACH CLIENT-AREA RESIZE.
+UpdateLayout PROC USES ebx ecx edx
+    ; FIT SQUARE CELLS TO THE WINDOW CLIENT AREA, THEN CENTER BOARD AND MENU.
+    ; THE LOGICAL BOARD REMAINS 32 COLUMNS BY 24 ROWS AT EVERY WINDOW SIZE.
+    mov eax, clientW
+    sub eax, 40
+    cmp eax, 1
+    jg layout_width_ok
+    mov eax, 1
+layout_width_ok:
+    xor edx, edx
+    mov ecx, COLS
+    div ecx
+    mov ebx, eax
+
+    mov eax, clientH
+    sub eax, 120
+    cmp eax, 1
+    jg layout_height_ok
+    mov eax, 1
+layout_height_ok:
+    xor edx, edx
+    mov ecx, ROWS
+    div ecx
+    cmp eax, ebx
+    jbe layout_cell_ready
+    mov eax, ebx
+layout_cell_ready:
+    cmp eax, 4
+    jae layout_cell_valid
+    mov eax, 12
+layout_cell_valid:
+    mov cellSize, eax
+    imul eax, COLS
+    mov boardW, eax
+    mov eax, cellSize
+    imul eax, ROWS
+    mov boardH, eax
+
+    mov eax, clientW
+    sub eax, boardW
+    shr eax, 1
+    mov boardX, eax
+
+    mov eax, clientH
+    sub eax, boardH
+    sub eax, 60
+    jns layout_y_valid
+    xor eax, eax
+layout_y_valid:
+    shr eax, 1
+    add eax, 60
+    mov boardY, eax
+
+    ; CENTER THE FIXED-SIZE MENU IN THE RESIZED CLIENT AREA.
+    mov eax, clientW
+    sub eax, 524
+    jns layout_menu_width_ok
+    xor eax, eax
+layout_menu_width_ok:
+    shr eax, 1
+    mov menuLeft, eax
+    mov eax, clientH
+    cmp eax, 500
+    ja layout_menu_height_center
+    mov menuTop, 0
+    jmp layout_menu_done
+layout_menu_height_center:
+    sub eax, 500
+    jns layout_menu_height_ok
+    xor eax, eax
+layout_menu_height_ok:
+    shr eax, 1
+    mov menuTop, eax
+layout_menu_done:
+    ret
+UpdateLayout ENDP
+
+InitGame PROC USES eax ecx
+    ; CLEAR RUN COUNTERS, PLACE A FOUR-SEGMENT SNAKE AT CENTER, SAVE ITS INITIAL
+    ; RENDER POSITION, AND SPAWN THE FIRST FOOD ON AN UNOCCUPIED CELL.
+    mov score, 0
+    mov gameOverReason, DEATH_NONE
+    mov regularBites, 0
+    mov bonusFruitActive, 0
+    mov spawnBonusPending, 0
+    mov snakeLen, 4
+    mov direction, DIR_RIGHT
+    mov queuedDirection, DIR_RIGHT
+    mov snakeX[0], 10
+    mov snakeX[4], 9
+    mov snakeX[8], 8
+    mov snakeX[12], 7
+    mov snakeY[0], 12
+    mov snakeY[4], 12
+    mov snakeY[8], 12
+    mov snakeY[12], 12
+    ; GOLD MAZE STARTS IN THE CLEAR CENTRAL CORRIDOR, NOT ON ONE OF ITS WALLS.
+    cmp gameLevel, LEVEL_GOLD
+    jne init_snake_ready
+    mov snakeX[0], 16
+    mov snakeX[4], 15
+    mov snakeX[8], 14
+    mov snakeX[12], 13
+    mov snakeY[0], 10
+    mov snakeY[4], 10
+    mov snakeY[8], 10
+    mov snakeY[12], 10
+init_snake_ready:
+    INVOKE SnapshotSnake
+    INVOKE Randomize
+    mov turnPending, 0
+    INVOKE SpawnFood
+    ret
+InitGame ENDP
+
+; CONVERT THE MENU'S SPEED LEVEL (1..5) INTO MILLISECONDS BETWEEN GRID STEPS.
+; SMALLER INTERVALS MEAN FASTER MOVEMENT. 80 MS IS THE ORIGINAL DEFAULT.
+SetGameSpeed PROC
+    mov eax, speedLevel
+    cmp eax, 1
+    jne speed_not_one
+    mov tickMs, 160
+    ret
+speed_not_one:
+    cmp eax, 2
+    jne speed_not_two
+    mov tickMs, 120
+    ret
+speed_not_two:
+    cmp eax, 3
+    jne speed_not_three
+    mov tickMs, 80
+    ret
+speed_not_three:
+    cmp eax, 4
+    jne speed_five
+    mov tickMs, 60
+    ret
+speed_five:
+    mov tickMs, 45
+    ret
+SetGameSpeed ENDP
+
+; SAVE LOGICAL POSITIONS BEFORE EACH STEP. RENDERFRAME BLENDS FROM THESE
+; COORDINATES TO SNAKEX/SNAKEY; COLLISION LOGIC CONTINUES USING GRID CELLS.
+SnapshotSnake PROC USES eax esi
+    mov eax, snakeLen
+    mov prevSnakeLen, eax
+    xor esi, esi
+snapshot_loop:
+    cmp esi, snakeLen
+    jae snapshot_done
+    mov eax, snakeX[esi*4]
+    mov prevSnakeX[esi*4], eax
+    mov eax, snakeY[esi*4]
+    mov prevSnakeY[esi*4], eax
+    inc esi
+    jmp snapshot_loop
+snapshot_done:
+    ret
+SnapshotSnake ENDP
+
+
+; PERSISTENT SCORE IS STORED AS ONE DWORD BESIDE THE PROGRAM WORKING DIRECTORY.
+LoadHighScore PROC USES ebx
+    ; READ ONE 4-BYTE SCORE FROM DISK. IF THE FILE IS ABSENT, SCORE STAYS ZERO.
+    LOCAL hFile:DWORD, bytesRead:DWORD
+    INVOKE CreateFileA, ADDR highScoreFile, 80000000h, 1, NULL, 3, 80h, NULL
+    mov hFile, eax
+    cmp eax, -1
+    je load_score_done
+    mov highScore, 0
+    INVOKE WinReadFile, hFile, ADDR highScore, 4, ADDR bytesRead, NULL
+    INVOKE WinCloseHandle, hFile
+load_score_done:
+    ret
+LoadHighScore ENDP
+
+SaveHighScore PROC USES ebx
+    ; STORE THE CURRENT HIGH SCORE AS ONE 4-BYTE VALUE BESIDE THE GAME.
+    LOCAL hFile:DWORD, bytesWritten:DWORD
+    INVOKE CreateFileA, ADDR highScoreFile, 40000000h, 0, NULL, 2, 80h, NULL
+    mov hFile, eax
+    cmp eax, -1
+    je save_score_done
+    INVOKE WinWriteFile, hFile, ADDR highScore, 4, ADDR bytesWritten, NULL
+    INVOKE WinCloseHandle, hFile
+save_score_done:
+    ret
+SaveHighScore ENDP
+
+; THE OPTIONS SCREEN USES THIS TO CLEAR BOTH MEMORY AND THE SAVED FILE.
+; IF GOLD MAZE WAS SELECTED, RETURN TO LEVEL 1 BECAUSE IT IS NOW LOCKED AGAIN.
+ResetHighScore PROC
+    mov highScore, 0
+    INVOKE SaveHighScore
+    cmp gameLevel, LEVEL_GOLD
+    jne reset_score_done
+    mov gameLevel, LEVEL_WRAP
+reset_score_done:
+    ret
+ResetHighScore ENDP
+; EAX=1 WHEN (X,Y) IS A BLACK MAZE CELL IN PATTERN LEVEL.
+; THESE RUNS REPRODUCE THE REFERENCE IMAGE WHILE LEAVING THE OUTER EDGE OPEN.
+IsObstacle PROC USES ecx edx, x:DWORD, y:DWORD
+    xor eax, eax
+    mov ecx, x
+    mov edx, y
+    cmp gameLevel, LEVEL_GOLD
+    je obstacle_gold
+    cmp gameLevel, LEVEL_PATTERN
+    jne obstacle_done
+    ; SMALL BROKEN L AT THE UPPER-LEFT CORNER.
+    cmp edx, 1
+    jne obstacle_corner_vertical
+    cmp ecx, 1
+    jb obstacle_top_bar
+    cmp ecx, 2
+    jbe obstacle_yes
+obstacle_corner_vertical:
+    cmp ecx, 1
+    jne obstacle_top_bar
+    cmp edx, 2
+    jb obstacle_top_bar
+    cmp edx, 3
+    jbe obstacle_yes
+    ; LONG UPPER HORIZONTAL DIVIDER AT ROW 1, COLUMNS 8 THROUGH 26.
+obstacle_top_bar:
+    cmp edx, 1
+    jne obstacle_center_vertical
+    cmp ecx, 8
+    jb obstacle_center_vertical
+    cmp ecx, 26
+    jbe obstacle_yes
+    ; MAIN VERTICAL DIVIDER FROM THE UPPER BAR DOWN TO THE FIRST CROSS-WALL.
+obstacle_center_vertical:
+    cmp ecx, 14
+    jne obstacle_first_cross
+    cmp edx, 1
+    jb obstacle_first_cross
+    cmp edx, 10
+    jbe obstacle_yes
+    ; FIRST CROSS-WALL HAS A DELIBERATE GAP IN THE MIDDLE.
+obstacle_first_cross:
+    cmp edx, 11
+    jne obstacle_mid_cross
+    cmp ecx, 14
+    jbe obstacle_yes
+    cmp ecx, 19
+    jae obstacle_yes
+    ; MIDDLE CROSS-WALL SPANS THE FULL PLAYFIELD.
+obstacle_mid_cross:
+    cmp edx, 16
+    jne obstacle_lower_vertical
+    mov eax, 1
+    jmp obstacle_done
+obstacle_lower_vertical:
+    cmp ecx, 22
+    jne obstacle_bottom_bar
+    cmp edx, 17
+    jb obstacle_bottom_bar
+    cmp edx, 23
+    jbe obstacle_yes
+    ; BOTTOM HORIZONTAL RUN ENDS AT THE LOWER VERTICAL DIVIDER.
+obstacle_bottom_bar:
+    cmp edx, 22
+    jne obstacle_done
+    cmp ecx, 21
+    jbe obstacle_yes
+    jmp obstacle_done
+obstacle_gold:
+    ; GOLD MAZE HAS A CLOSED OUTER EDGE AND A WINDING SQUARE SPIRAL INSIDE.
+    ; ITS PERIMETER IS SOLID; ITS INTERIOR STROKES ARE LISTED FROM OUTSIDE IN.
+    cmp ecx, 0
+    je obstacle_yes
+    cmp ecx, COLS-1
+    je obstacle_yes
+    cmp edx, 0
+    je obstacle_yes
+    cmp edx, ROWS-1
+    je obstacle_yes
+    cmp edx, 2
+    jne gold_right_outer
+    cmp ecx, 2
+    jb gold_right_outer
+    cmp ecx, 14
+    jbe obstacle_yes
+    cmp ecx, 19
+    jb gold_right_outer
+    cmp ecx, 29
+    jbe obstacle_yes
+gold_right_outer:
+    cmp ecx, 29
+    jne gold_bottom_outer
+    cmp edx, 2
+    jb gold_bottom_outer
+    cmp edx, 8
+    jbe obstacle_yes
+    cmp edx, 12
+    jb gold_bottom_outer
+    cmp edx, 20
+    jbe obstacle_yes
+gold_bottom_outer:
+    cmp edx, 20
+    jne gold_left_outer
+    cmp ecx, 8
+    jb gold_left_outer
+    cmp ecx, 29
+    jbe obstacle_yes
+gold_left_outer:
+    cmp ecx, 7
+    jne gold_upper_inner
+    cmp edx, 8
+    jb gold_upper_inner
+    cmp edx, 19
+    jbe obstacle_yes
+gold_upper_inner:
+    cmp edx, 5
+    jne gold_right_inner
+    cmp ecx, 7
+    jb gold_right_inner
+    cmp ecx, 21
+    jbe obstacle_yes
+gold_right_inner:
+    cmp ecx, 26
+    jne gold_lower_inner
+    cmp edx, 5
+    jb gold_lower_inner
+    cmp edx, 11
+    jbe obstacle_yes
+    cmp edx, 15
+    jb gold_lower_inner
+    cmp edx, 17
+    jbe obstacle_yes
+gold_lower_inner:
+    cmp edx, 17
+    jne gold_left_middle
+    cmp ecx, 13
+    jb gold_left_middle
+    cmp ecx, 26
+    jbe obstacle_yes
+gold_left_middle:
+    cmp ecx, 10
+    jne gold_upper_middle
+    cmp edx, 12
+    jb gold_upper_middle
+    cmp edx, 17
+    jbe obstacle_yes
+gold_upper_middle:
+    cmp edx, 8
+    jne gold_right_middle
+    cmp ecx, 10
+    jb gold_right_middle
+    cmp ecx, 18
+    jbe obstacle_yes
+gold_right_middle:
+    cmp ecx, 22
+    jne gold_center_bottom
+    cmp edx, 8
+    jb gold_center_bottom
+    cmp edx, 10
+    jbe obstacle_yes
+    cmp edx, 14
+    je obstacle_yes
+gold_center_bottom:
+    cmp edx, 14
+    jne gold_center_left
+    cmp ecx, 16
+    jb gold_center_left
+    cmp ecx, 22
+    jbe obstacle_yes
+gold_center_left:
+    cmp ecx, 14
+    jne obstacle_done
+    cmp edx, 11
+    jb obstacle_done
+    cmp edx, 14
+    jbe obstacle_yes
+    jmp obstacle_done
+obstacle_yes:
+    mov eax, 1
+obstacle_done:
+    ret
+IsObstacle ENDP
+
+; PICK A CHANGING PSEUDO-RANDOM START CELL, THEN SCAN THE WHOLE GRID IF OCCUPIED.
+SpawnFood PROC USES ebx esi edi
+    ; IRVINE RANDOMRANGE USES EAX AS THE EXCLUSIVE UPPER LIMIT AND RETURNS
+    ; ONE FLAT GRID INDEX IN EAX. 0 <= RESULT < COLS*ROWS.
+    mov eax, COLS*ROWS
+    INVOKE RandomRange
+    mov ebx, eax                    ; FIRST CANDIDATE, ANYWHERE ON THE BOARD
+    xor edi, edi                    ; NUMBER OF CELLS CHECKED
+spawn_try:
+    cmp edi, COLS*ROWS
+    jae spawn_done
+    mov eax, ebx
+    xor edx, edx
+    mov ecx, COLS
+    div ecx
+    mov foodX, edx
+    mov foodY, eax
+    xor esi, esi
+spawn_check_snake:
+    cmp esi, snakeLen
+    jae spawn_check_wall
+    mov eax, snakeX[esi*4]
+    cmp eax, foodX
+    jne spawn_next_segment
+    mov eax, snakeY[esi*4]
+    cmp eax, foodY
+    je spawn_next_cell
+spawn_next_segment:
+    inc esi
+    jmp spawn_check_snake
+spawn_check_wall:
+    INVOKE IsObstacle, foodX, foodY
+    test eax, eax
+    jnz spawn_next_cell
+    jmp spawn_done
+spawn_next_cell:
+    inc ebx
+    cmp ebx, COLS*ROWS
+    jb spawn_count
+    xor ebx, ebx
+spawn_count:
+    inc edi
+    jmp spawn_try
+spawn_done:
+    ; EDI REACHES THE GRID SIZE ONLY IF EVERY CELL WAS OCCUPIED BY THE SNAKE
+    ; OR A WALL. END CLEANLY INSTEAD OF LEAVING FOOD UNDER THE SNAKE FOREVER.
+    cmp edi, COLS*ROWS
+    jb spawn_return
+    mov gameOverReason, DEATH_CLEAR
+    mov gameState, STATE_GAMEOVER
+spawn_return:
+    ret
+SpawnFood ENDP
+; SPAWN THE TIMED BONUS FRUIT ON A FREE CELL, AVOIDING THE REGULAR FRUIT TOO.
+SpawnBonusFruit PROC USES ebx esi edi
+    mov eax, COLS*ROWS
+    INVOKE RandomRange
+    mov ebx, eax
+    xor edi, edi
+bonus_spawn_try:
+    cmp edi, COLS*ROWS
+    jae bonus_spawn_done
+    mov eax, ebx
+    xor edx, edx
+    mov ecx, COLS
+    div ecx
+    mov bonusFruitX, edx
+    mov bonusFruitY, eax
+    mov eax, bonusFruitX
+    cmp eax, foodX
+    jne bonus_check_snake_start
+    mov eax, bonusFruitY
+    cmp eax, foodY
+    je bonus_spawn_next
+bonus_check_snake_start:
+    xor esi, esi
+bonus_check_snake:
+    cmp esi, snakeLen
+    jae bonus_check_wall
+    mov eax, snakeX[esi*4]
+    cmp eax, bonusFruitX
+    jne bonus_next_segment
+    mov eax, snakeY[esi*4]
+    cmp eax, bonusFruitY
+    je bonus_spawn_next
+bonus_next_segment:
+    inc esi
+    jmp bonus_check_snake
+bonus_check_wall:
+    INVOKE IsObstacle, bonusFruitX, bonusFruitY
+    test eax, eax
+    jnz bonus_spawn_next
+    mov bonusFruitActive, 1
+    INVOKE GetTickCount
+    add eax, BONUS_MS
+    mov bonusUntil, eax
+    jmp bonus_spawn_done
+bonus_spawn_next:
+    inc ebx
+    cmp ebx, COLS*ROWS
+    jb bonus_spawn_count
+    xor ebx, ebx
+bonus_spawn_count:
+    inc edi
+    jmp bonus_spawn_try
+bonus_spawn_done:
+    ret
+SpawnBonusFruit ENDP
+
+; EXPIRE USING WRAP-SAFE TICK ARITHMETIC, INCLUDING WHILE THE GAME IS PAUSED.
+UpdateBonusTimer PROC
+    cmp bonusFruitActive, 0
+    je bonus_timer_done
+    INVOKE GetTickCount
+    sub eax, bonusUntil
+    js bonus_timer_done
+    mov bonusFruitActive, 0
+bonus_timer_done:
+    ret
+UpdateBonusTimer ENDP
+
+; MOVE ONE GRID CELL, THEN HANDLE WRAPPING, WALLS, FOOD, AND SELF COLLISION.
+UpdateSnake PROC USES ebx esi edi
+    LOCAL nextX:DWORD, nextY:DWORD, growing:DWORD, bonusEaten:DWORD, scanCount:DWORD, oldLen:DWORD
+
+    INVOKE UpdateBonusTimer
+    mov eax, snakeLen
+    mov oldLen, eax
+    mov eax, queuedDirection
+    mov direction, eax
+    mov turnPending, 0
+    mov eax, snakeX[0]
+    mov edx, snakeY[0]
+    cmp direction, DIR_UP
+    jne update_right
+    dec edx
+    jmp update_edge
+update_right:
+    cmp direction, DIR_RIGHT
+    jne update_down
+    inc eax
+    jmp update_edge
+update_down:
+    cmp direction, DIR_DOWN
+    jne update_left
+    inc edx
+    jmp update_edge
+update_left:
+    dec eax
+
+update_edge:
+    cmp gameLevel, LEVEL_WALL
+    je update_solid_edge
+    cmp gameLevel, LEVEL_GOLD
+    je update_solid_edge
+    ; BORDERLESS AND PATTERN MODES WRAP AT THE OUTER EDGE.
+    cmp eax, 0
+    jge wrap_check_right
+    mov eax, COLS-1
+wrap_check_right:
+    cmp eax, COLS
+    jl wrap_check_top
+    xor eax, eax
+wrap_check_top:
+    cmp edx, 0
+    jge wrap_check_bottom
+    mov edx, ROWS-1
+wrap_check_bottom:
+    cmp edx, ROWS
+    jl update_check_wall
+    xor edx, edx
+    jmp update_check_wall
+
+update_solid_edge:
+    cmp eax, 0
+    jl update_hit_wall
+    cmp eax, COLS
+    jge update_hit_wall
+    cmp edx, 0
+    jl update_hit_wall
+    cmp edx, ROWS
+    jge update_hit_wall
+
+update_check_wall:
+    mov nextX, eax
+    mov nextY, edx
+    INVOKE IsObstacle, nextX, nextY
+    test eax, eax
+    jnz update_hit_obstacle
+
+    mov growing, 0
+    mov bonusEaten, 0
+    mov eax, nextX
+    cmp eax, foodX
+    jne check_bonus_fruit
+    mov eax, nextY
+    cmp eax, foodY
+    jne check_bonus_fruit
+    mov growing, 1
+    jmp update_scan_body
+check_bonus_fruit:
+    cmp bonusFruitActive, 0
+    je update_scan_body
+    mov eax, nextX
+    cmp eax, bonusFruitX
+    jne update_scan_body
+    mov eax, nextY
+    cmp eax, bonusFruitY
+    jne update_scan_body
+    mov growing, 1
+    mov bonusEaten, 1
+update_scan_body:
+    mov ecx, snakeLen
+    cmp growing, 0
+    jne scan_body_setup
+    dec ecx                       ; TAIL LEAVES ITS CELL WHEN NOT GROWING.
+scan_body_setup:
+    mov scanCount, ecx
+    xor esi, esi
+scan_body_loop:
+    cmp esi, scanCount
+    jae update_grow_and_shift
+    mov eax, snakeX[esi*4]
+    cmp eax, nextX
+    jne scan_body_next
+    mov eax, snakeY[esi*4]
+    cmp eax, nextY
+    je update_hit_self
+scan_body_next:
+    inc esi
+    jmp scan_body_loop
+
+update_grow_and_shift:
+    cmp growing, 0
+    je update_shift
+    cmp bonusEaten, 0
+    jne update_bonus_growth
+    cmp snakeLen, MAXSEG
+    jae update_shift
+    inc snakeLen
+    inc score
+    inc regularBites
+    cmp regularBites, 3
+    jb update_high_score
+    mov regularBites, 0
+    mov spawnBonusPending, 1
+    jmp update_high_score
+update_bonus_growth:
+    mov bonusFruitActive, 0
+    mov eax, snakeLen
+    add eax, 3
+    cmp eax, MAXSEG
+    jbe store_bonus_length
+    mov eax, MAXSEG
+store_bonus_length:
+    mov snakeLen, eax
+    add score, 3
+update_high_score:
+    mov eax, score
+    cmp eax, highScore
+    jbe update_shift
+    mov highScore, eax
+    INVOKE SaveHighScore
+
+update_shift:
+    mov esi, snakeLen
+    dec esi
+shift_loop:
+    test esi, esi
+    jz set_new_head
+    mov eax, oldLen
+    cmp esi, eax
+    jb shift_from_previous
+    mov eax, oldLen
+    dec eax
+    shl eax, 2
+    mov ebx, snakeX[eax]
+    mov snakeX[esi*4], ebx
+    mov ebx, snakeY[eax]
+    mov snakeY[esi*4], ebx
+    jmp shift_next
+shift_from_previous:
+    mov eax, snakeX[esi*4-4]
+    mov snakeX[esi*4], eax
+    mov eax, snakeY[esi*4-4]
+    mov snakeY[esi*4], eax
+shift_next:
+    dec esi
+    jmp shift_loop
+set_new_head:
+    mov eax, nextX
+    mov snakeX[0], eax
+    mov eax, nextY
+    mov snakeY[0], eax
+    cmp growing, 0
+    je update_done
+    cmp bonusEaten, 0
+    jne update_done
+    INVOKE SpawnFood
+    cmp spawnBonusPending, 0
+    je update_done
+    mov spawnBonusPending, 0
+    INVOKE SpawnBonusFruit
+update_done:
+    ret
+update_hit_wall:
+    mov gameOverReason, DEATH_WALL
+    jmp update_dead
+update_hit_obstacle:
+    mov gameOverReason, DEATH_OBSTACLE
+    jmp update_dead
+update_hit_self:
+    mov gameOverReason, DEATH_SELF
+update_dead:
+    mov gameState, STATE_GAMEOVER
+    ret
+UpdateSnake ENDP
+
+; ==================== GDI BOARD AND OBSTACLE DRAWING ====================
+; FILL ONE GRID CELL IN THE CURRENT OFF-SCREEN DRAWING BUFFER.
+DrawCell PROC USES eax, hdc:DWORD, x:DWORD, y:DWORD, hBrush:DWORD
+    ; TURN A GRID COORDINATE INTO ITS PIXEL RECTANGLE AND FILL THAT RECTANGLE.
+    LOCAL cellRect:RECT
+    mov eax, x
+    imul eax, cellSize
+    add eax, boardX
+    mov cellRect.left, eax
+    add eax, cellSize
+    mov cellRect.right, eax
+    mov eax, y
+    imul eax, cellSize
+    add eax, boardY
+    mov cellRect.top, eax
+    add eax, cellSize
+    mov cellRect.bottom, eax
+    INVOKE FillRect, hdc, ADDR cellRect, hBrush
+    ret
+DrawCell ENDP
+
+; DRAW AN INCLUSIVE HORIZONTAL RANGE OF OBSTACLE CELLS.
+DrawWallRun PROC USES eax ecx, hdc:DWORD, firstCol:DWORD, lastCol:DWORD, rowNum:DWORD, brushHandle:DWORD
+    mov eax, firstCol
+wall_run_loop:
+    cmp eax, lastCol
+    jg wall_run_done
+    INVOKE DrawCell, hdc, eax, rowNum, brushHandle
+    inc eax
+    jmp wall_run_loop
+wall_run_done:
+    ret
+DrawWallRun ENDP
+
+; DRAW THE REFERENCE PATTERN IN BLACK WITH OPENINGS; THIS LEVEL HAS NO BORDER.
+RenderPattern PROC USES eax ecx, hdc:DWORD, hBrush:DWORD
+    LOCAL row:DWORD
+    INVOKE DrawWallRun, hdc, 1, 2, 1, hBrush
+    INVOKE DrawCell, hdc, 1, 2, hBrush
+    INVOKE DrawCell, hdc, 1, 3, hBrush
+    INVOKE DrawWallRun, hdc, 8, 26, 1, hBrush
+    mov row, 1
+pattern_center_vertical:
+    cmp row, 10
+    jg pattern_first_cross
+    INVOKE DrawCell, hdc, 14, row, hBrush
+    inc row
+    jmp pattern_center_vertical
+pattern_first_cross:
+    INVOKE DrawWallRun, hdc, 0, 14, 11, hBrush
+    INVOKE DrawWallRun, hdc, 19, 31, 11, hBrush
+    INVOKE DrawWallRun, hdc, 0, 31, 16, hBrush
+    mov row, 17
+pattern_lower_vertical:
+    cmp row, 23
+    jg pattern_bottom_bar
+    INVOKE DrawCell, hdc, 22, row, hBrush
+    inc row
+    jmp pattern_lower_vertical
+pattern_bottom_bar:
+    INVOKE DrawWallRun, hdc, 0, 21, 22, hBrush
+    ret
+RenderPattern ENDP
+
+; DRAW GOLD MAZE'S SQUARE SPIRAL USING THE SAME CELLS CHECKED BY ISOBSTACLE.
+RenderGoldMaze PROC USES eax ecx, hdc:DWORD, hBrush:DWORD
+    LOCAL row:DWORD
+    INVOKE DrawWallRun, hdc, 2, 14, 2, hBrush
+    INVOKE DrawWallRun, hdc, 19, 29, 2, hBrush
+    INVOKE DrawWallRun, hdc, 8, 29, 20, hBrush
+    INVOKE DrawWallRun, hdc, 7, 21, 5, hBrush
+    INVOKE DrawWallRun, hdc, 13, 26, 17, hBrush
+    INVOKE DrawWallRun, hdc, 10, 18, 8, hBrush
+    INVOKE DrawWallRun, hdc, 16, 22, 14, hBrush
+    mov row, 2
+gold_right_outer_draw:
+    cmp row, 8
+    jg gold_right_outer_gap
+    INVOKE DrawCell, hdc, 29, row, hBrush
+    inc row
+    jmp gold_right_outer_draw
+gold_right_outer_gap:
+    mov row, 12
+gold_right_outer_lower:
+    cmp row, 20
+    jg gold_left_outer_start
+    INVOKE DrawCell, hdc, 29, row, hBrush
+    inc row
+    jmp gold_right_outer_lower
+gold_left_outer_start:
+    mov row, 8
+gold_left_outer_draw:
+    cmp row, 19
+    jg gold_right_inner_start
+    INVOKE DrawCell, hdc, 7, row, hBrush
+    inc row
+    jmp gold_left_outer_draw
+gold_right_inner_start:
+    mov row, 5
+gold_right_inner_upper:
+    cmp row, 11
+    jg gold_right_inner_lower_start
+    INVOKE DrawCell, hdc, 26, row, hBrush
+    inc row
+    jmp gold_right_inner_upper
+gold_right_inner_lower_start:
+    mov row, 15
+gold_right_inner_lower:
+    cmp row, 17
+    jg gold_left_middle_start
+    INVOKE DrawCell, hdc, 26, row, hBrush
+    inc row
+    jmp gold_right_inner_lower
+gold_left_middle_start:
+    mov row, 12
+gold_left_vertical_draw:
+    cmp row, 17
+    jg gold_inner_right_start
+    INVOKE DrawCell, hdc, 10, row, hBrush
+    inc row
+    jmp gold_left_vertical_draw
+gold_inner_right_start:
+    mov row, 8
+gold_inner_right_upper:
+    cmp row, 10
+    jg gold_inner_right_middle_start
+    INVOKE DrawCell, hdc, 22, row, hBrush
+    inc row
+    jmp gold_inner_right_upper
+gold_inner_right_middle_start:
+    INVOKE DrawCell, hdc, 22, 14, hBrush
+    mov row, 11
+gold_center_left_draw:
+    cmp row, 14
+    jg gold_maze_done
+    INVOKE DrawCell, hdc, 14, row, hBrush
+    inc row
+    jmp gold_center_left_draw
+gold_maze_done:
+    ret
+RenderGoldMaze ENDP
+
+; DRAW ONE ROUNDED SNAKE SEGMENT USING ITS INTERPOLATED COLOR.
+; THE LAST SEGMENTS ARE INSET TO MAKE THE TAIL TAPER.
+DrawSnakeSegment PROC USES eax, hdc:DWORD, x:DWORD, y:DWORD, segmentColor:DWORD, segmentIndex:DWORD
+    LOCAL segmentRect:RECT, inset:DWORD
+    INVOKE SetDCBrushColor, hdc, segmentColor
+    mov inset, 1
+    mov eax, snakeLen
+    dec eax
+    cmp segmentIndex, eax
+    jne segment_not_tail
+    mov inset, 4
+    jmp segment_bounds
+segment_not_tail:
+    dec eax
+    cmp segmentIndex, eax
+    jne segment_bounds
+    mov inset, 2
+segment_bounds:
+    mov eax, x
+    add eax, inset
+    mov segmentRect.left, eax
+    add eax, cellSize
+    mov edx, inset
+    add edx, edx
+    sub eax, edx
+    mov segmentRect.right, eax
+    mov eax, y
+    add eax, inset
+    mov segmentRect.top, eax
+    add eax, cellSize
+    mov edx, inset
+    add edx, edx
+    sub eax, edx
+    mov segmentRect.bottom, eax
+    INVOKE Ellipse, hdc, segmentRect.left, segmentRect.top, segmentRect.right, segmentRect.bottom
+    ret
+DrawSnakeSegment ENDP
+
+; CONNECT NEIGHBORING ROUNDED SEGMENTS INTO A CONTINUOUS BODY.
+; DO NOT DRAW A CONNECTOR ACROSS THE WRAP SEAM AT AN OUTER EDGE.
+DrawSnakeLink PROC USES eax ebx ecx edx, hdc:DWORD, x1:DWORD, y1:DWORD, x2:DWORD, y2:DWORD, linkColor:DWORD, px1:DWORD, py1:DWORD, px2:DWORD, py2:DWORD
+    LOCAL linkRect:RECT, hBrush:DWORD, cx1:DWORD, cy1:DWORD, cx2:DWORD, cy2:DWORD, half:DWORD
+    mov ebx, cellSize
+    shr ebx, 1
+    mov eax, px1
+    add eax, ebx
+    mov cx1, eax
+    mov eax, py1
+    add eax, ebx
+    mov cy1, eax
+    mov eax, px2
+    add eax, ebx
+    mov cx2, eax
+    mov eax, py2
+    add eax, ebx
+    mov cy2, eax
+
+    ; LOGICAL CELLS CAN BE ADJACENT EVEN WHILE THEIR INTERPOLATED PIXELS ARE
+    ; ON OPPOSITE SCREEN EDGES DURING A WRAP. NEVER BRIDGE THAT SCREEN-SIZED
+    ; GAP; LEAVE THOSE TWO VISIBLE ENDS DISCONNECTED FOR THE WRAP TRANSITION.
+    mov eax, cx1
+    sub eax, cx2
+    jns link_abs_dx_ready
+    neg eax
+link_abs_dx_ready:
+    mov ecx, cellSize
+    shl ecx, 1
+    cmp eax, ecx
+    ja link_done
+    mov eax, cy1
+    sub eax, cy2
+    jns link_abs_dy_ready
+    neg eax
+link_abs_dy_ready:
+    cmp eax, ecx
+    ja link_done
+
+    ; ONLY NEIGHBORING CELLS QUALIFY. THIS PREVENTS A WRAP SEAM BECOMING A
+    ; FULL-BOARD CONNECTOR AND AVOIDS CONNECTING NONCONTIGUOUS BODY CELLS.
+    mov eax, x1
+    sub eax, x2
+    cmp eax, 1
+    je link_horizontal
+    cmp eax, -1
+    je link_horizontal
+    mov eax, y1
+    sub eax, y2
+    cmp eax, 1
+    je link_vertical
+    cmp eax, -1
+    je link_vertical
+    ret
+link_horizontal:
+    mov eax, y1
+    cmp eax, y2
+    jne link_done
+    mov eax, cx1
+    cmp eax, cx2
+    jle link_h_ordered
+    xchg eax, cx2
+link_h_ordered:
+    mov linkRect.left, eax
+    mov eax, cx2
+    mov linkRect.right, eax
+    mov eax, cy1
+    add eax, cy2
+    shr eax, 1
+    ; MATCH CONNECTOR THICKNESS TO THE SEGMENT DIAMETER. USING HALF A CELL
+    ; HERE LEAVES PINCHED GAPS AND MAKES THE SNAKE LOOK LIKE LINKED BEADS.
+    mov ecx, cellSize
+    shr ecx, 1
+    dec ecx
+    mov half, ecx
+    sub eax, ecx
+    mov linkRect.top, eax
+    mov eax, cy1
+    add eax, cy2
+    shr eax, 1
+    add eax, half
+    mov linkRect.bottom, eax
+    jmp link_paint
+link_vertical:
+    mov eax, x1
+    cmp eax, x2
+    jne link_done
+    mov eax, cy1
+    cmp eax, cy2
+    jle link_v_ordered
+    xchg eax, cy2
+link_v_ordered:
+    mov linkRect.top, eax
+    mov eax, cy2
+    mov linkRect.bottom, eax
+    mov eax, cx1
+    add eax, cx2
+    shr eax, 1
+    mov ecx, cellSize
+    shr ecx, 1
+    dec ecx
+    mov half, ecx
+    sub eax, ecx
+    mov linkRect.left, eax
+    mov eax, cx1
+    add eax, cx2
+    shr eax, 1
+    add eax, half
+    mov linkRect.right, eax
+link_paint:
+    INVOKE GetStockObject, DC_BRUSH
+    mov hBrush, eax
+    INVOKE SetDCBrushColor, hdc, linkColor
+    INVOKE FillRect, hdc, ADDR linkRect, hBrush
+link_done:
+    ret
+DrawSnakeLink ENDP
+
+; DRAW ONE WHITE EYE AND ITS DARK PUPIL; THE PUPIL OFFSET SHOWS DIRECTION.
+DrawSnakeEye PROC USES eax, hdc:DWORD, centerX:DWORD, centerY:DWORD, eyeSize:DWORD, pupilDX:DWORD, pupilDY:DWORD
+    ; SELECT A WHITE BRUSH FOR THE EYE, THEN BLACK FOR ITS DIRECTIONAL PUPIL.
+    LOCAL eyeRect:RECT, pupilRect:RECT, oldBrush:DWORD, pupilSize:DWORD
+    mov eax, eyeSize
+    shr eax, 1
+    mov ecx, centerX
+    sub ecx, eax
+    mov eyeRect.left, ecx
+    mov ecx, centerX
+    add ecx, eax
+    mov eyeRect.right, ecx
+    mov ecx, centerY
+    sub ecx, eax
+    mov eyeRect.top, ecx
+    mov ecx, centerY
+    add ecx, eax
+    mov eyeRect.bottom, ecx
+    INVOKE GetStockObject, WHITE_BRUSH
+    INVOKE SelectObject, hdc, eax
+    mov oldBrush, eax
+    INVOKE Ellipse, hdc, eyeRect.left, eyeRect.top, eyeRect.right, eyeRect.bottom
+    mov eax, eyeSize
+    shr eax, 2
+    cmp eax, 2
+    jge eye_pupil_size
+    mov eax, 2
+eye_pupil_size:
+    mov pupilSize, eax
+    mov ecx, centerX
+    add ecx, pupilDX
+    mov edx, pupilSize
+    shr edx, 1
+    sub ecx, edx
+    mov pupilRect.left, ecx
+    mov ecx, centerX
+    add ecx, pupilDX
+    add ecx, edx
+    mov pupilRect.right, ecx
+    mov ecx, centerY
+    add ecx, pupilDY
+    sub ecx, edx
+    mov pupilRect.top, ecx
+    mov ecx, centerY
+    add ecx, pupilDY
+    add ecx, edx
+    mov pupilRect.bottom, ecx
+    INVOKE GetStockObject, BLACK_BRUSH
+    INVOKE SelectObject, hdc, eax
+    INVOKE Ellipse, hdc, pupilRect.left, pupilRect.top, pupilRect.right, pupilRect.bottom
+    INVOKE SelectObject, hdc, oldBrush
+    ret
+DrawSnakeEye ENDP
+
+; DRAW THE TWO FORWARD-FACING EYES AFTER THE REST OF THE SNAKE BODY.
+DrawSnakeHead PROC USES eax ebx ecx edx, hdc:DWORD
+    ; PLACE THE EYES ON THE FRONT HALF OF THE HEAD BASED ON CURRENT DIRECTION.
+    LOCAL headCX:DWORD, headCY:DWORD, eyeOffset:DWORD, eyeSize:DWORD, front:DWORD, pupilDX:DWORD, pupilDY:DWORD
+    mov eax, renderSnakeX[0]
+    mov ebx, cellSize
+    shr ebx, 1
+    add eax, ebx
+    mov headCX, eax
+    mov eax, renderSnakeY[0]
+    add eax, ebx
+    mov headCY, eax
+    mov eax, cellSize
+    shr eax, 3
+    cmp eax, 2
+    jge head_eye_offset
+    mov eax, 2
+head_eye_offset:
+    mov eyeOffset, eax
+    mov eax, cellSize
+    shr eax, 2
+    cmp eax, 3
+    jge head_eye_size
+    mov eax, 3
+head_eye_size:
+    mov eyeSize, eax
+    mov pupilDX, 0
+    mov pupilDY, 0
+    mov front, 0
+    cmp direction, DIR_UP
+    jne head_not_up
+    mov eax, headCY
+    sub eax, eyeOffset
+    mov front, eax
+    mov eax, eyeOffset
+    neg eax
+    mov pupilDY, eax
+    mov eax, headCX
+    sub eax, eyeOffset
+    INVOKE DrawSnakeEye, hdc, eax, front, eyeSize, pupilDX, pupilDY
+    mov eax, headCX
+    add eax, eyeOffset
+    INVOKE DrawSnakeEye, hdc, eax, front, eyeSize, pupilDX, pupilDY
+    ret
+head_not_up:
+    cmp direction, DIR_DOWN
+    jne head_not_down
+    mov eax, headCY
+    add eax, eyeOffset
+    mov front, eax
+    mov eax, eyeOffset
+    mov pupilDY, eax
+    mov eax, headCX
+    sub eax, eyeOffset
+    INVOKE DrawSnakeEye, hdc, eax, front, eyeSize, pupilDX, pupilDY
+    mov eax, headCX
+    add eax, eyeOffset
+    INVOKE DrawSnakeEye, hdc, eax, front, eyeSize, pupilDX, pupilDY
+    ret
+head_not_down:
+    cmp direction, DIR_LEFT
+    jne head_right
+    mov eax, headCX
+    sub eax, eyeOffset
+    mov front, eax
+    mov eax, eyeOffset
+    neg eax
+    mov pupilDX, eax
+    mov eax, headCY
+    sub eax, eyeOffset
+    INVOKE DrawSnakeEye, hdc, front, eax, eyeSize, pupilDX, pupilDY
+    mov eax, headCY
+    add eax, eyeOffset
+    INVOKE DrawSnakeEye, hdc, front, eax, eyeSize, pupilDX, pupilDY
+    ret
+head_right:
+    mov eax, headCX
+    add eax, eyeOffset
+    mov front, eax
+    mov eax, eyeOffset
+    mov pupilDX, eax
+    mov eax, headCY
+    sub eax, eyeOffset
+    INVOKE DrawSnakeEye, hdc, front, eax, eyeSize, pupilDX, pupilDY
+    mov eax, headCY
+    add eax, eyeOffset
+    INVOKE DrawSnakeEye, hdc, front, eax, eyeSize, pupilDX, pupilDY
+    ret
+DrawSnakeHead ENDP
+
+; DRAW A LEVEL-SELECTOR CARD; THE CURRENTLY SELECTED LEVEL IS HIGHLIGHTED.
+DrawMenuOption PROC USES eax, hdc:DWORD, yPos:DWORD, mode:DWORD, titlePtr:DWORD, titleLen:DWORD
+    LOCAL card:RECT, cardBrush:DWORD, textY:DWORD, textX:DWORD
+    mov eax, menuLeft
+    mov card.left, eax
+    add eax, 524
+    mov card.right, eax
+    mov eax, yPos
+    mov card.top, eax
+    add eax, 48
+    mov card.bottom, eax
+    mov eax, mode
+    cmp eax, gameLevel
+    jne card_idle
+    mov eax, 006D7252h
+    jmp card_create
+card_idle:
+    mov eax, 0038322Ch
+card_create:
+    INVOKE CreateSolidBrush, eax
+    mov cardBrush, eax
+    INVOKE FillRect, hdc, ADDR card, cardBrush
+    INVOKE DeleteObject, cardBrush
+    mov eax, mode
+    cmp eax, gameLevel
+    jne card_text_idle
+    INVOKE WinSetTextColor, hdc, 00FFFFFFh
+    jmp card_text_draw
+card_text_idle:
+    INVOKE WinSetTextColor, hdc, 00C5D9D3h
+card_text_draw:
+    mov eax, menuLeft
+    add eax, 24
+    mov textX, eax
+    mov eax, yPos
+    add eax, 15
+    mov textY, eax
+    INVOKE TextOutA, hdc, textX, textY, titlePtr, titleLen
+    ret
+DrawMenuOption ENDP
+; GUI HELPER THAT CONVERTS A DWORD VALUE TO DRAWABLE DECIMAL TEXT.
+DrawNumber PROC USES eax ebx ecx edx edi, hdc:DWORD, x:DWORD, y:DWORD, value:DWORD
+    ; DRAW A DWORD AS DECIMAL TEXT AT (X,Y) ON THE BACK BUFFER.
+    ; REPEATED DIVISION BY TEN BUILDS DIGITS BACKWARD IN A LOCAL BUFFER.
+    ; TEXTOUTA THEN DRAWS THE DIGITS WITHOUT THE ZERO BYTE TERMINATOR.
+    LOCAL digits[12]:BYTE
+    LOCAL textLength:DWORD
+    lea edi, digits[11]
+    mov BYTE PTR [edi], 0
+    mov eax, value
+    mov ebx, 10
+    mov textLength, 0
+number_loop:
+    xor edx, edx
+    div ebx
+    add dl, '0'
+    dec edi
+    mov BYTE PTR [edi], dl
+    inc textLength
+    test eax, eax
+    jnz number_loop
+    INVOKE TextOutA, hdc, x, y, edi, textLength
+    ret
+DrawNumber ENDP
+
+; ==================== COMPLETE WIN32/GDI FRAME RENDERER ====================
+; DRAW TO A COMPATIBLE BITMAP, THEN COPY THE FINISHED FRAME TO THE WINDOW.
+RenderFrame PROC USES ebx esi edi, paintHdc:DWORD
+    ; DRAW THE WHOLE FRAME INTO AN OFF-SCREEN BITMAP. A SINGLE BITBLT COPIES THE
+    ; FINISHED IMAGE TO THE WINDOW TO PREVENT FLICKER. TEMPORARY GDI OBJECTS
+    ; ARE DELETED BEFORE RETURNING SO HANDLES DO NOT ACCUMULATE EACH FRAME.
+    LOCAL backDC:DWORD, backBmp:DWORD, priorBmp:DWORD
+    LOCAL fullRect:RECT, boardRect:RECT, foodRect:RECT, bonusRect:RECT, borderRect:RECT
+    LOCAL brushShell:DWORD, brushBoard:DWORD, brushFood:DWORD, brushBonus:DWORD, brushWall:DWORD, brushFrame:DWORD
+    LOCAL i:DWORD, oldBrush:DWORD, menuY:DWORD, bonusSeconds:DWORD, gradientDenom:DWORD
+    LOCAL redVal:DWORD, greenVal:DWORD, blueVal:DWORD, segmentColor:DWORD, accentColor:DWORD
+    LOCAL progress:DWORD, renderIndex:DWORD, pixelOffset:SDWORD
+    LOCAL speedNumX:DWORD, speedNumY:DWORD
+    LOCAL snakeDCState:SDWORD, clipRight:SDWORD, clipBottom:SDWORD
+    LOCAL splashBrush:DWORD, splashFont:DWORD, priorFont:DWORD
+
+    INVOKE CreateCompatibleDC, paintHdc
+    mov backDC, eax
+    INVOKE CreateCompatibleBitmap, paintHdc, clientW, clientH
+    mov backBmp, eax
+    INVOKE SelectObject, backDC, backBmp
+    mov priorBmp, eax
+
+    cmp gameState, STATE_SPLASH
+    jne shell_regular
+    INVOKE CreateSolidBrush, 00000000h
+    jmp shell_ready
+shell_regular:
+    INVOKE CreateSolidBrush, 00182322h
+shell_ready:
+    mov brushShell, eax
+    cmp gameLevel, LEVEL_WRAP
+    je palette_green
+    cmp gameLevel, LEVEL_WALL
+    je palette_brown
+    cmp gameLevel, LEVEL_GOLD
+    je palette_gold
+    ; LEVEL 3 USES A SOFT LIGHT GREY BOARD.
+    INVOKE CreateSolidBrush, 00D8D8D8h
+    mov brushBoard, eax
+    jmp palette_fruit
+palette_gold:
+    ; GOLD MAZE USES A WARM PALE-GOLD PLAYFIELD.
+    INVOKE CreateSolidBrush, 00A9D8EFh
+    mov brushBoard, eax
+    jmp palette_fruit
+palette_green:
+    ; LEVEL 1 USES ONE SOLID LIGHT GREEN.
+    INVOKE CreateSolidBrush, 0086C86Ah
+    mov brushBoard, eax
+    jmp palette_fruit
+palette_brown:
+    ; LEVEL 2 USES ONE SOLID LIGHT BROWN.
+    INVOKE CreateSolidBrush, 008CB4D2h
+    mov brushBoard, eax
+palette_fruit:
+    INVOKE CreateSolidBrush, 003D49F4h
+    mov brushFood, eax
+    INVOKE CreateSolidBrush, 0020D8FFh
+    mov brushBonus, eax
+    cmp gameLevel, LEVEL_WALL
+    je accent_border
+    cmp gameLevel, LEVEL_PATTERN
+    je accent_pattern
+    cmp gameLevel, LEVEL_GOLD
+    je accent_gold
+    mov eax, 0062D8A4h
+    jmp accent_create
+accent_border:
+    mov eax, 003D96FFh
+    jmp accent_create
+accent_pattern:
+    mov eax, 00000000h             ; PATTERN MAZE WALLS ARE BLACK.
+    jmp accent_create
+accent_gold:
+    mov eax, 00304A78h             ; GOLD MAZE USES DARK SLATE-BLUE WALLS.
+accent_create:
+    mov accentColor, eax
+    INVOKE CreateSolidBrush, accentColor
+    mov brushWall, eax
+    INVOKE CreateSolidBrush, accentColor
+    mov brushFrame, eax
+
+    mov fullRect.left, 0
+    mov fullRect.top, 0
+    mov eax, clientW
+    mov fullRect.right, eax
+    mov eax, clientH
+    mov fullRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR fullRect, brushShell
+
+    cmp gameState, STATE_SPLASH
+    jne render_not_splash
+    ; MINIMAL NOKIA-INSPIRED RED AND GREEN CORNER LOGO ON BLACK.
+    mov eax, clientW
+    shr eax, 1
+    sub eax, 105
+    mov boardRect.left, eax
+    mov eax, clientH
+    shr eax, 1
+    sub eax, 150
+    mov boardRect.top, eax
+    mov eax, boardRect.left
+    add eax, 160
+    mov boardRect.right, eax
+    mov eax, boardRect.top
+    add eax, 32
+    mov boardRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR boardRect, brushFood
+    mov eax, boardRect.top
+    add eax, 32
+    mov boardRect.top, eax
+    mov eax, boardRect.left
+    add eax, 32
+    mov boardRect.right, eax
+    mov eax, boardRect.top
+    add eax, 98
+    mov boardRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR boardRect, brushFood
+    INVOKE CreateSolidBrush, 0000FF00h
+    mov splashBrush, eax
+    mov eax, clientW
+    shr eax, 1
+    add eax, 100
+    mov boardRect.left, eax
+    mov eax, clientH
+    shr eax, 1
+    add eax, 40
+    mov boardRect.top, eax
+    mov eax, boardRect.left
+    add eax, 32
+    mov boardRect.right, eax
+    mov eax, boardRect.top
+    add eax, 100
+    mov boardRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR boardRect, splashBrush
+    mov eax, clientW
+    shr eax, 1
+    sub eax, 60
+    mov boardRect.left, eax
+    mov eax, clientH
+    shr eax, 1
+    add eax, 108
+    mov boardRect.top, eax
+    mov eax, clientW
+    shr eax, 1
+    add eax, 132
+    mov boardRect.right, eax
+    mov eax, boardRect.top
+    add eax, 32
+    mov boardRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR boardRect, splashBrush
+    INVOKE DeleteObject, splashBrush
+    INVOKE CreateFontA, 68, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, ADDR fontName
+    mov splashFont, eax
+    INVOKE SelectObject, backDC, splashFont
+    mov priorFont, eax
+    INVOKE SetBkMode, backDC, TRANSPARENT
+    INVOKE WinSetTextColor, backDC, 00FFFFFFh
+    mov eax, clientW
+    shr eax, 1
+    sub eax, 128
+    mov edx, clientH
+    shr edx, 1
+    sub edx, 52
+    INVOKE TextOutA, backDC, eax, edx, ADDR splashTitle, LENGTHOF splashTitle-1
+    INVOKE SelectObject, backDC, priorFont
+    INVOKE DeleteObject, splashFont
+    INVOKE WinSetTextColor, backDC, 00DDDDDDh
+    mov eax, clientW
+    shr eax, 1
+    sub eax, 42
+    mov edx, clientH
+    shr edx, 1
+    add edx, 42
+    INVOKE TextOutA, backDC, eax, edx, ADDR splashLoading, LENGTHOF splashLoading-1
+    jmp render_blit
+render_not_splash:
+
+    mov eax, boardX
+    mov boardRect.left, eax
+    mov eax, boardY
+    mov boardRect.top, eax
+    mov eax, boardX
+    add eax, boardW
+    mov boardRect.right, eax
+    mov eax, boardY
+    add eax, boardH
+    mov boardRect.bottom, eax
+    ; FILL THE BOARD ONCE WITH THE SELECTED SOLID LEVEL COLOR.
+    INVOKE FillRect, backDC, ADDR boardRect, brushBoard
+
+
+    ; CLASSIC BORDER AND GOLD MAZE DRAW A SEPARATE PERIMETER; OTHER LEVELS WRAP.
+    cmp gameState, STATE_MENU
+    je border_done
+    cmp gameLevel, LEVEL_WALL
+    je border_draw
+    cmp gameLevel, LEVEL_GOLD
+    jne border_done
+border_draw:
+    mov eax, boardX
+    sub eax, 4
+    mov borderRect.left, eax
+    mov eax, boardY
+    sub eax, 4
+    mov borderRect.top, eax
+    mov eax, boardX
+    add eax, boardW
+    add eax, 4
+    mov borderRect.right, eax
+    mov eax, boardY
+    mov borderRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR borderRect, brushFrame
+    mov eax, boardY
+    add eax, boardH
+    mov borderRect.top, eax
+    add eax, 4
+    mov borderRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR borderRect, brushFrame
+    mov eax, boardY
+    mov borderRect.top, eax
+    add eax, boardH
+    mov borderRect.bottom, eax
+    mov eax, boardX
+    sub eax, 4
+    mov borderRect.left, eax
+    add eax, 4
+    mov borderRect.right, eax
+    INVOKE FillRect, backDC, ADDR borderRect, brushFrame
+    mov eax, boardX
+    add eax, boardW
+    mov borderRect.left, eax
+    add eax, 4
+    mov borderRect.right, eax
+    INVOKE FillRect, backDC, ADDR borderRect, brushFrame
+border_done:
+
+    INVOKE SetBkMode, backDC, TRANSPARENT
+    INVOKE WinSetTextColor, backDC, 00E6F3EDh
+    cmp gameState, STATE_MENU
+    je render_menu
+    cmp gameState, STATE_OPTIONS
+    je render_options
+    jmp render_game
+render_menu:
+    INVOKE WinSetTextColor, backDC, 004C93E5h
+    mov eax, menuLeft
+    add eax, 212
+    mov edx, menuTop
+    add edx, 36
+    INVOKE TextOutA, backDC, eax, edx, ADDR menuLine1, LENGTHOF menuLine1-1
+    INVOKE WinSetTextColor, backDC, 00E6F3EDh
+    mov eax, menuLeft
+    add eax, 174
+    mov edx, menuTop
+    add edx, 70
+    INVOKE TextOutA, backDC, eax, edx, ADDR menuSubtitle, LENGTHOF menuSubtitle-1
+    mov eax, menuTop
+    add eax, 110
+    mov menuY, eax
+    INVOKE DrawMenuOption, backDC, menuY, LEVEL_WRAP, ADDR optionWrap, LENGTHOF optionWrap-1
+    add menuY, 54
+    INVOKE DrawMenuOption, backDC, menuY, LEVEL_WALL, ADDR optionBorder, LENGTHOF optionBorder-1
+    add menuY, 54
+    INVOKE DrawMenuOption, backDC, menuY, LEVEL_PATTERN, ADDR optionPattern, LENGTHOF optionPattern-1
+    add menuY, 54
+    cmp highScore, 50
+    jb render_locked_gold
+    INVOKE DrawMenuOption, backDC, menuY, LEVEL_GOLD, ADDR optionGold, LENGTHOF optionGold-1
+    jmp render_menu_buttons
+render_locked_gold:
+    INVOKE DrawMenuOption, backDC, menuY, LEVEL_GOLD, ADDR optionGoldLocked, LENGTHOF optionGoldLocked-1
+render_menu_buttons:
+    INVOKE CreateSolidBrush, 004C93E5h
+    mov oldBrush, eax
+    mov eax, menuLeft
+    add eax, 130
+    mov boardRect.left, eax
+    mov eax, menuTop
+    add eax, 334
+    mov boardRect.top, eax
+    mov eax, menuLeft
+    add eax, 394
+    mov boardRect.right, eax
+    mov eax, menuTop
+    add eax, 384
+    mov boardRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR boardRect, oldBrush
+    INVOKE DeleteObject, oldBrush
+    INVOKE WinSetTextColor, backDC, 00FFFFFFh
+    mov eax, menuLeft
+    add eax, 217
+    mov edx, menuTop
+    add edx, 351
+    INVOKE TextOutA, backDC, eax, edx, ADDR startLabel, LENGTHOF startLabel-1
+    ; THE OPTIONS BUTTON OPENS SPEED CONTROLS AND THE PERSISTENT SCORE RESET.
+    INVOKE CreateSolidBrush, 0038322Ch
+    mov oldBrush, eax
+    mov eax, menuLeft
+    add eax, 130
+    mov boardRect.left, eax
+    mov eax, menuTop
+    add eax, 392
+    mov boardRect.top, eax
+    mov eax, menuLeft
+    add eax, 394
+    mov boardRect.right, eax
+    mov eax, menuTop
+    add eax, 442
+    mov boardRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR boardRect, oldBrush
+    INVOKE DeleteObject, oldBrush
+    INVOKE WinSetTextColor, backDC, 00E6F3EDh
+    mov eax, menuLeft
+    add eax, 232
+    mov edx, menuTop
+    add edx, 407
+    INVOKE TextOutA, backDC, eax, edx, ADDR optionsLabel, LENGTHOF optionsLabel-1
+    INVOKE WinSetTextColor, backDC, 00B6C7C0h
+    mov eax, menuLeft
+    add eax, 54
+    mov edx, menuTop
+    add edx, 458
+    INVOKE TextOutA, backDC, eax, edx, ADDR menuFooter, LENGTHOF menuFooter-1
+    jmp render_blit
+
+render_options:
+    ; OPTIONS PAGE HAS EXPLICIT SPEED DECREMENT/INCREMENT AND SCORE-RESET BUTTONS.
+    INVOKE WinSetTextColor, backDC, 004C93E5h
+    mov eax, menuLeft
+    add eax, 218
+    mov edx, menuTop
+    add edx, 45
+    INVOKE TextOutA, backDC, eax, edx, ADDR optionsTitle, LENGTHOF optionsTitle-1
+    INVOKE WinSetTextColor, backDC, 00E6F3EDh
+    mov eax, menuLeft
+    add eax, 100
+    mov edx, menuTop
+    add edx, 90
+    INVOKE TextOutA, backDC, eax, edx, ADDR optionsSubtitle, LENGTHOF optionsSubtitle-1
+    mov eax, menuLeft
+    add eax, 126
+    mov edx, menuTop
+    add edx, 142
+    INVOKE TextOutA, backDC, eax, edx, ADDR speedLabel, LENGTHOF speedLabel-1
+    ; MINUS SPEED BUTTON.
+    INVOKE CreateSolidBrush, 0038322Ch
+    mov oldBrush, eax
+    mov eax, menuLeft
+    add eax, 110
+    mov boardRect.left, eax
+    mov eax, menuTop
+    add eax, 178
+    mov boardRect.top, eax
+    mov eax, menuLeft
+    add eax, 200
+    mov boardRect.right, eax
+    mov eax, menuTop
+    add eax, 238
+    mov boardRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR boardRect, oldBrush
+    INVOKE DeleteObject, oldBrush
+    ; PLUS SPEED BUTTON.
+    INVOKE CreateSolidBrush, 0038322Ch
+    mov oldBrush, eax
+    mov eax, menuLeft
+    add eax, 324
+    mov boardRect.left, eax
+    mov eax, menuTop
+    add eax, 178
+    mov boardRect.top, eax
+    mov eax, menuLeft
+    add eax, 414
+    mov boardRect.right, eax
+    mov eax, menuTop
+    add eax, 238
+    mov boardRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR boardRect, oldBrush
+    INVOKE DeleteObject, oldBrush
+    INVOKE WinSetTextColor, backDC, 00FFFFFFh
+    mov eax, menuLeft
+    add eax, 151
+    mov edx, menuTop
+    add edx, 200
+    INVOKE TextOutA, backDC, eax, edx, ADDR minusLabel, 1
+    mov eax, menuLeft
+    add eax, 365
+    mov edx, menuTop
+    add edx, 200
+    INVOKE TextOutA, backDC, eax, edx, ADDR plusLabel, 1
+    mov eax, menuLeft
+    add eax, 258
+    mov speedNumX, eax
+    mov eax, menuTop
+    add eax, 200
+    mov speedNumY, eax
+    INVOKE DrawNumber, backDC, speedNumX, speedNumY, speedLevel
+    ; RESET HIGH SCORE BUTTON.
+    INVOKE CreateSolidBrush, 0038322Ch
+    mov oldBrush, eax
+    mov eax, menuLeft
+    add eax, 70
+    mov boardRect.left, eax
+    mov eax, menuTop
+    add eax, 272
+    mov boardRect.top, eax
+    mov eax, menuLeft
+    add eax, 454
+    mov boardRect.right, eax
+    mov eax, menuTop
+    add eax, 326
+    mov boardRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR boardRect, oldBrush
+    INVOKE DeleteObject, oldBrush
+    INVOKE WinSetTextColor, backDC, 00E6F3EDh
+    mov eax, menuLeft
+    add eax, 174
+    mov edx, menuTop
+    add edx, 289
+    INVOKE TextOutA, backDC, eax, edx, ADDR resetHighLabel, LENGTHOF resetHighLabel-1
+    ; RETURN BUTTON.
+    INVOKE CreateSolidBrush, 004C93E5h
+    mov oldBrush, eax
+    mov eax, menuLeft
+    add eax, 70
+    mov boardRect.left, eax
+    mov eax, menuTop
+    add eax, 344
+    mov boardRect.top, eax
+    mov eax, menuLeft
+    add eax, 454
+    mov boardRect.right, eax
+    mov eax, menuTop
+    add eax, 398
+    mov boardRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR boardRect, oldBrush
+    INVOKE DeleteObject, oldBrush
+    INVOKE WinSetTextColor, backDC, 00FFFFFFh
+    mov eax, menuLeft
+    add eax, 176
+    mov edx, menuTop
+    add edx, 361
+    INVOKE TextOutA, backDC, eax, edx, ADDR backMenuLabel, LENGTHOF backMenuLabel-1
+    INVOKE WinSetTextColor, backDC, 00B6C7C0h
+    mov eax, menuLeft
+    add eax, 95
+    mov edx, menuTop
+    add edx, 428
+    INVOKE TextOutA, backDC, eax, edx, ADDR optionsFooter, LENGTHOF optionsFooter-1
+    jmp render_blit
+
+render_game:
+    INVOKE TextOutA, backDC, 20, 12, ADDR scoreLabel, LENGTHOF scoreLabel-1
+    INVOKE DrawNumber, backDC, 76, 12, score
+    INVOKE TextOutA, backDC, 150, 12, ADDR highLabel, LENGTHOF highLabel-1
+    INVOKE DrawNumber, backDC, 198, 12, highScore
+    INVOKE TextOutA, backDC, 260, 12, ADDR levelLabel, LENGTHOF levelLabel-1
+    cmp gameLevel, LEVEL_WRAP
+    jne render_level2
+    INVOKE TextOutA, backDC, 310, 12, ADDR levelLabels, 4
+    jmp render_level_done
+render_level2:
+    cmp gameLevel, LEVEL_WALL
+    jne render_level3
+    INVOKE TextOutA, backDC, 310, 12, ADDR levelLabels+5, 6
+    jmp render_level_done
+render_level3:
+    cmp gameLevel, LEVEL_PATTERN
+    jne render_level4
+    INVOKE TextOutA, backDC, 310, 12, ADDR levelLabels+12, 7
+    jmp render_level_done
+render_level4:
+    INVOKE TextOutA, backDC, 310, 12, ADDR levelLabels+20, 9
+render_level_done:
+    cmp bonusFruitActive, 0
+    je render_no_bonus_hud
+    INVOKE WinSetTextColor, backDC, 0020D8FFh
+    INVOKE TextOutA, backDC, 420, 12, ADDR bonusLabel, LENGTHOF bonusLabel-1
+    INVOKE GetTickCount
+    mov edx, bonusUntil
+    sub edx, eax
+    add edx, 999
+    mov eax, edx
+    xor edx, edx
+    mov ecx, 1000
+    div ecx
+    mov bonusSeconds, eax
+    INVOKE DrawNumber, backDC, 500, 12, bonusSeconds
+    INVOKE TextOutA, backDC, 520, 12, ADDR secondsLabel, LENGTHOF secondsLabel-1
+    INVOKE WinSetTextColor, backDC, 00E6F3EDh
+render_no_bonus_hud:
+    cmp gameState, STATE_PAUSED
+    jne render_not_paused
+    INVOKE TextOutA, backDC, 20, 38, ADDR pauseLine, LENGTHOF pauseLine-1
+    jmp render_game_cells
+render_not_paused:
+    cmp gameState, STATE_GAMEOVER
+    jne render_game_cells
+
+render_game_cells:
+    ; DRAW THE OBSTACLE MAP FOR WHICHEVER MAZE LEVEL IS ACTIVE.
+    cmp gameLevel, LEVEL_PATTERN
+    jne render_gold_maze
+    INVOKE RenderPattern, backDC, brushWall
+    jmp render_food
+render_gold_maze:
+    cmp gameLevel, LEVEL_GOLD
+    jne render_food
+    INVOKE RenderGoldMaze, backDC, brushWall
+
+render_food:
+    ; REGULAR FRUIT IS A SMALL RED-ORANGE CIRCLE.
+    mov eax, foodX
+    imul eax, cellSize
+    add eax, boardX
+    add eax, 4
+    mov foodRect.left, eax
+    add eax, cellSize
+    sub eax, 8
+    mov foodRect.right, eax
+    mov eax, foodY
+    imul eax, cellSize
+    add eax, boardY
+    add eax, 4
+    mov foodRect.top, eax
+    add eax, cellSize
+    sub eax, 8
+    mov foodRect.bottom, eax
+    INVOKE SelectObject, backDC, brushFood
+    mov oldBrush, eax
+    INVOKE Ellipse, backDC, foodRect.left, foodRect.top, foodRect.right, foodRect.bottom
+    INVOKE SelectObject, backDC, oldBrush
+
+    cmp bonusFruitActive, 0
+    je render_snake_start
+    mov eax, bonusFruitX
+    imul eax, cellSize
+    add eax, boardX
+    add eax, 2
+    mov bonusRect.left, eax
+    add eax, cellSize
+    sub eax, 4
+    mov bonusRect.right, eax
+    mov eax, bonusFruitY
+    imul eax, cellSize
+    add eax, boardY
+    add eax, 2
+    mov bonusRect.top, eax
+    add eax, cellSize
+    sub eax, 4
+    mov bonusRect.bottom, eax
+    INVOKE SelectObject, backDC, brushBonus
+    mov oldBrush, eax
+    INVOKE Ellipse, backDC, bonusRect.left, bonusRect.top, bonusRect.right, bonusRect.bottom
+    INVOKE SelectObject, backDC, oldBrush
+
+render_snake_start:
+    ; KEEP EVERY SNAKE PIXEL INSIDE THE PLAYFIELD. INTERPOLATION AT AN EDGE
+    ; MAY PLACE A SEGMENT PARTLY BEYOND IT FOR ONE FRAME; GDI CLIPS THAT PART.
+    INVOKE SaveDC, backDC
+    mov snakeDCState, eax
+    mov eax, boardX
+    add eax, boardW
+    mov clipRight, eax
+    mov eax, boardY
+    add eax, boardH
+    mov clipBottom, eax
+    INVOKE IntersectClipRect, backDC, boardX, boardY, clipRight, clipBottom
+    INVOKE GetStockObject, DC_BRUSH
+    INVOKE SelectObject, backDC, eax
+    ; SUPPRESS PER-SEGMENT OUTLINES: THEY MADE THE CONNECTED BODY LOOK LIKE
+    ; SEPARATE BEADS. THE ORIGINAL PEN IS RESTORED AFTER THE EYES ARE DRAWN.
+    INVOKE GetStockObject, NULL_PEN
+    INVOKE SelectObject, backDC, eax
+    ; CONVERT LOGICAL CELLS TO PIXEL POSITIONS BETWEEN GRID STEPS. UPDATESNAKE
+    ; STILL RUNS ONCE PER FIXED 80 MS; THIS ONLY ANIMATES HOW EACH STEP IS DRAWN.
+    mov progress, 256
+    cmp gameState, STATE_PLAYING
+    jne render_positions_begin
+    INVOKE GetTickCount
+    sub eax, lastStep
+    imul eax, 256
+    xor edx, edx
+    mov ecx, tickMs
+    div ecx
+    cmp eax, 256
+    jbe render_progress_ready
+    mov eax, 256
+render_progress_ready:
+    mov progress, eax
+render_positions_begin:
+    mov renderIndex, 0
+render_position_loop:
+    mov eax, renderIndex
+    cmp eax, snakeLen
+    jae render_positions_done
+    mov eax, renderIndex
+    shl eax, 2
+    mov esi, eax
+    cmp gameState, STATE_PLAYING
+    jne render_position_static
+    mov eax, renderIndex
+    cmp eax, prevSnakeLen
+    jae render_position_static
+    ; X DELTA IS THE SHORTEST GRID DISPLACEMENT IN WRAPPING MODES.
+    mov eax, snakeX[esi]
+    sub eax, prevSnakeX[esi]
+    cmp gameLevel, LEVEL_WALL
+    je render_x_delta_ready
+    cmp gameLevel, LEVEL_GOLD
+    je render_x_delta_ready
+    cmp eax, COLS/2
+    jle render_x_negative_check
+    sub eax, COLS
+    jmp render_x_delta_ready
+render_x_negative_check:
+    cmp eax, -(COLS/2)
+    jge render_x_delta_ready
+    add eax, COLS
+render_x_delta_ready:
+    imul eax, cellSize
+    imul eax, progress
+    sar eax, 8
+    mov pixelOffset, eax
+    mov eax, prevSnakeX[esi]
+    imul eax, cellSize
+    add eax, boardX
+    add eax, pixelOffset
+    cmp eax, boardX
+    jge render_x_not_left
+    add eax, boardW
+render_x_not_left:
+    mov edx, boardX
+    add edx, boardW
+    cmp eax, edx
+    jl render_x_saved
+    sub eax, boardW
+render_x_saved:
+    mov renderSnakeX[esi], eax
+    ; Y INTERPOLATION FOLLOWS THE SAME SHORTEST-PATH WRAP RULE.
+    mov eax, snakeY[esi]
+    sub eax, prevSnakeY[esi]
+    cmp gameLevel, LEVEL_WALL
+    je render_y_delta_ready
+    cmp gameLevel, LEVEL_GOLD
+    je render_y_delta_ready
+    cmp eax, ROWS/2
+    jle render_y_negative_check
+    sub eax, ROWS
+    jmp render_y_delta_ready
+render_y_negative_check:
+    cmp eax, -(ROWS/2)
+    jge render_y_delta_ready
+    add eax, ROWS
+render_y_delta_ready:
+    imul eax, cellSize
+    imul eax, progress
+    sar eax, 8
+    mov pixelOffset, eax
+    mov eax, prevSnakeY[esi]
+    imul eax, cellSize
+    add eax, boardY
+    add eax, pixelOffset
+    cmp eax, boardY
+    jge render_y_not_top
+    add eax, boardH
+render_y_not_top:
+    mov edx, boardY
+    add edx, boardH
+    cmp eax, edx
+    jl render_y_saved
+    sub eax, boardH
+render_y_saved:
+    mov renderSnakeY[esi], eax
+    jmp render_position_next
+render_position_static:
+    mov eax, snakeX[esi]
+    imul eax, cellSize
+    add eax, boardX
+    mov renderSnakeX[esi], eax
+    mov eax, snakeY[esi]
+    imul eax, cellSize
+    add eax, boardY
+    mov renderSnakeY[esi], eax
+render_position_next:
+    inc renderIndex
+    jmp render_position_loop
+render_positions_done:
+    ; DRAW BODY CONNECTORS FIRST; THE ROUNDED CELLS COVER THEIR ENDS AND
+    ; CREATE A SMOOTH CONTINUOUS SILHOUETTE THROUGH TURNS.
+    mov eax, snakeLen
+    dec eax
+    mov i, eax
+snake_link_loop:
+    mov eax, i
+    cmp eax, 1
+    jl snake_links_done
+    mov eax, i
+    shl eax, 2
+    mov esi, eax
+    mov eax, snakeX[esi]
+    mov ebx, snakeY[esi]
+    mov ecx, snakeX[esi-4]
+    mov edx, snakeY[esi-4]
+    INVOKE DrawSnakeLink, backDC, eax, ebx, ecx, edx, 00FFD2A0h, renderSnakeX[esi], renderSnakeY[esi], renderSnakeX[esi-4], renderSnakeY[esi-4]
+    dec i
+    jmp snake_link_loop
+snake_links_done:
+    mov eax, snakeLen
+    mov gradientDenom, eax
+    dec gradientDenom
+    mov eax, snakeLen
+    mov i, eax
+    dec i
+snake_draw_loop:
+    mov eax, i
+    cmp eax, 0
+    jl snake_draw_done
+    mov eax, gradientDenom
+    test eax, eax
+    jnz snake_gradient
+    mov redVal, 0
+    mov greenVal, 0
+    mov blueVal, 80
+    jmp snake_gradient_ready
+snake_gradient:
+    mov eax, i
+    imul eax, 160
+    xor edx, edx
+    mov ecx, gradientDenom
+    div ecx
+    mov redVal, eax
+    mov eax, i
+    imul eax, 210
+    xor edx, edx
+    mov ecx, gradientDenom
+    div ecx
+    mov greenVal, eax
+    mov eax, i
+    imul eax, 175
+    xor edx, edx
+    mov ecx, gradientDenom
+    div ecx
+    add eax, 80
+    mov blueVal, eax
+snake_gradient_ready:
+    mov eax, blueVal
+    shl eax, 16
+    mov edx, greenVal
+    shl edx, 8
+    or eax, edx
+    or eax, redVal
+    mov segmentColor, eax
+    mov eax, i
+    shl eax, 2
+    mov esi, eax
+    INVOKE DrawSnakeSegment, backDC, renderSnakeX[esi], renderSnakeY[esi], segmentColor, i
+    dec i
+    jmp snake_draw_loop
+snake_draw_done:
+    ; EYES ARE PAINTED LAST SO THEY REMAIN CRISP AND VISIBLE OVER THE HEAD.
+    INVOKE DrawSnakeHead, backDC
+    INVOKE RestoreDC, backDC, snakeDCState
+    cmp gameState, STATE_GAMEOVER
+    jne render_blit
+    ; PROMINENT GAME OVER HEADING, FOLLOWED BY CAUSE AND CONTROLS.
+    mov eax, boardX
+    add eax, 28
+    mov boardRect.left, eax
+    mov eax, boardY
+    mov edx, boardH
+    shr edx, 1
+    add eax, edx
+    sub eax, 70
+    mov boardRect.top, eax
+    mov eax, boardX
+    add eax, boardW
+    sub eax, 28
+    mov boardRect.right, eax
+    mov eax, boardRect.top
+    add eax, 140
+    mov boardRect.bottom, eax
+    INVOKE FillRect, backDC, ADDR boardRect, brushShell
+    INVOKE SetBkMode, backDC, TRANSPARENT
+    INVOKE WinSetTextColor, backDC, 00FFFFFFh
+    INVOKE CreateFontA, 42, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, ADDR fontName
+    mov splashFont, eax
+    INVOKE SelectObject, backDC, splashFont
+    mov priorFont, eax
+    mov eax, boardRect.left
+    add eax, 18
+    mov edx, boardRect.top
+    add edx, 8
+    cmp gameOverReason, DEATH_CLEAR
+    je render_board_cleared_title
+    INVOKE TextOutA, backDC, eax, edx, ADDR gameOverTitle, LENGTHOF gameOverTitle-1
+    jmp render_gameover_title_done
+render_board_cleared_title:
+    INVOKE TextOutA, backDC, eax, edx, ADDR boardClearTitle, LENGTHOF boardClearTitle-1
+render_gameover_title_done:
+    INVOKE SelectObject, backDC, priorFont
+    INVOKE DeleteObject, splashFont
+    mov eax, boardRect.left
+    add eax, 18
+    mov edx, boardRect.top
+    add edx, 74
+    cmp gameOverReason, DEATH_WALL
+    je render_cause_wall
+    cmp gameOverReason, DEATH_OBSTACLE
+    je render_cause_obstacle
+    cmp gameOverReason, DEATH_CLEAR
+    je render_cause_clear
+    INVOKE TextOutA, backDC, eax, edx, ADDR causeSelfText, LENGTHOF causeSelfText-1
+    jmp render_gameover_help
+render_cause_wall:
+    INVOKE TextOutA, backDC, eax, edx, ADDR causeWallText, LENGTHOF causeWallText-1
+    jmp render_gameover_help
+render_cause_obstacle:
+    INVOKE TextOutA, backDC, eax, edx, ADDR causeObstacleText, LENGTHOF causeObstacleText-1
+    jmp render_gameover_help
+render_cause_clear:
+    INVOKE TextOutA, backDC, eax, edx, ADDR causeClearText, LENGTHOF causeClearText-1
+render_gameover_help:
+    mov eax, boardRect.left
+    add eax, 18
+    mov edx, boardRect.top
+    add edx, 108
+    INVOKE TextOutA, backDC, eax, edx, ADDR gameOverHelp, LENGTHOF gameOverHelp-1
+render_blit:
+    INVOKE BitBlt, paintHdc, 0, 0, clientW, clientH, backDC, 0, 0, SRCCOPY
+    INVOKE SelectObject, backDC, priorBmp
+    INVOKE DeleteObject, backBmp
+    INVOKE DeleteDC, backDC
+    INVOKE DeleteObject, brushShell
+    INVOKE DeleteObject, brushBoard
+    INVOKE DeleteObject, brushFood
+    INVOKE DeleteObject, brushBonus
+    INVOKE DeleteObject, brushWall
+    INVOKE DeleteObject, brushFrame
+    ret
+RenderFrame ENDP
+
+; ==================== WIN32 WINDOW PROCEDURE ====================
+; WINDOWS CALLS WNDPROC FOR PAINT, RESIZE, KEYBOARD, MOUSE, AND TIMER EVENTS.
+; UMSG IDENTIFIES THE EVENT; WPARAM/LPARAM CARRY ITS EVENT-SPECIFIC VALUES.
+WndProc PROC hwnd:DWORD, uMsg:DWORD, wParam:DWORD, lParam:DWORD
+    LOCAL paintDC:DWORD
+
+    mov eax, uMsg
+    cmp eax, WM_DESTROY
+    je window_destroy
+    cmp eax, WM_ERASEBKGND
+    je window_erase
+    cmp eax, WM_PAINT
+    je window_paint
+    cmp eax, WM_SIZE
+    je window_resize
+    cmp eax, WM_TIMER
+    je window_timer
+    cmp eax, WM_KEYDOWN
+    je window_key
+    cmp eax, WM_LBUTTONDOWN
+    je window_click
+    INVOKE DefWindowProcA, hwnd, uMsg, wParam, lParam
+    ret
+
+; HANDLE THE CLIENT-AREA RESIZE AND RECENTER THE GRID.
+window_resize:
+    ; WM_SIZE PACKS WIDTH IN LPARAM'S LOW 16 BITS AND HEIGHT IN ITS HIGH 16.
+    mov eax, lParam
+    mov ecx, eax
+    and eax, 0FFFFh
+    test eax, eax
+    jz window_resize_done
+    mov clientW, eax
+    shr ecx, 16
+    test ecx, ecx
+    jz window_resize_done
+    mov clientH, ecx
+    INVOKE UpdateLayout
+window_resize_done:
+    INVOKE InvalidateRect, hwnd, NULL, 0
+    xor eax, eax
+    ret
+
+; SUPPRESS THE EXTRA BACKGROUND ERASE; THE BACK BUFFER PAINTS EVERY PIXEL.
+window_erase:
+    mov eax, 1                         ; SUPPRESS BACKGROUND ERASE; BACK BUFFER PAINTS ALL
+    ret
+
+; TELL THE MESSAGE LOOP TO EXIT WHEN THE USER CLOSES THE WINDOW.
+window_destroy:
+    INVOKE PostQuitMessage, 0
+    xor eax, eax
+    ret
+
+; PAINT ONE COMPLETE FRAME AND VALIDATE THE WINDOW'S INVALIDATED REGION.
+window_paint:
+    INVOKE BeginPaint, hwnd, ADDR ps
+    mov paintDC, eax
+    INVOKE RenderFrame, paintDC
+    INVOKE EndPaint, hwnd, ADDR ps
+    xor eax, eax
+    ret
+
+; HANDLE MENU AND OPTIONS CLICKS USING WINDOW-CLIENT COORDINATES.
+window_click:
+    cmp gameState, STATE_OPTIONS
+    je options_click
+    cmp gameState, STATE_MENU
+    jne window_invalidate
+    mov eax, lParam
+    mov ecx, eax
+    and eax, 0FFFFh
+    shr ecx, 16
+    cmp eax, menuLeft
+    jb menu_check_start
+    mov edx, menuLeft
+    add edx, 524
+    cmp eax, edx
+    ja menu_check_start
+    sub ecx, menuTop
+    cmp ecx, 110
+    jb menu_check_start
+    cmp ecx, 158
+    jbe menu_click_wrap
+    cmp ecx, 164
+    jb menu_check_start
+    cmp ecx, 212
+    jbe menu_click_border
+    cmp ecx, 218
+    jb menu_check_start
+    cmp ecx, 266
+    jbe menu_click_pattern
+    cmp ecx, 272
+    jb menu_check_start
+    cmp ecx, 320
+    jbe menu_click_gold
+    cmp ecx, 392
+    jb menu_check_start
+    cmp ecx, 442
+    jbe menu_click_options
+    jmp menu_check_start
+menu_click_wrap:
+    mov gameLevel, LEVEL_WRAP
+    jmp window_invalidate
+menu_click_border:
+    mov gameLevel, LEVEL_WALL
+    jmp window_invalidate
+menu_click_pattern:
+    mov gameLevel, LEVEL_PATTERN
+    jmp window_invalidate
+menu_click_gold:
+    cmp highScore, 50
+    jb window_invalidate
+    mov gameLevel, LEVEL_GOLD
+    jmp window_invalidate
+menu_click_options:
+    mov edx, menuLeft
+    add edx, 130
+    cmp eax, edx
+    jb window_invalidate
+    add edx, 264
+    cmp eax, edx
+    ja window_invalidate
+    mov gameState, STATE_OPTIONS
+    jmp window_invalidate
+menu_check_start:
+    mov eax, lParam
+    mov ecx, eax
+    and eax, 0FFFFh
+    shr ecx, 16
+    mov edx, menuLeft
+    add edx, 130
+    cmp eax, edx
+    jb window_invalidate
+    add edx, 264
+    cmp eax, edx
+    ja window_invalidate
+    sub ecx, menuTop
+    cmp ecx, 334
+    jb window_invalidate
+    cmp ecx, 384
+    ja window_invalidate
+    INVOKE InitGame
+    mov gameState, STATE_PLAYING
+    INVOKE GetTickCount
+    mov lastStep, eax
+    INVOKE SetTimer, hwnd, TIMER_ID, FRAME_MS, NULL
+    jmp window_invalidate
+
+; HANDLE SPEED, HIGH-SCORE RESET, AND RETURN BUTTON CLICKS ON THE OPTIONS PAGE.
+options_click:
+    mov eax, lParam
+    mov ecx, eax
+    and eax, 0FFFFh
+    shr ecx, 16
+    sub ecx, menuTop
+    cmp ecx, 178
+    jb options_check_reset
+    cmp ecx, 238
+    ja options_check_reset
+    mov edx, menuLeft
+    add edx, 110
+    cmp eax, edx
+    jb options_check_plus
+    add edx, 90
+    cmp eax, edx
+    ja options_check_plus
+    cmp speedLevel, 1
+    jbe options_click_done
+    dec speedLevel
+    INVOKE SetGameSpeed
+    jmp options_click_done
+options_check_plus:
+    mov edx, menuLeft
+    add edx, 324
+    cmp eax, edx
+    jb options_click_done
+    add edx, 90
+    cmp eax, edx
+    ja options_click_done
+    cmp speedLevel, 5
+    jae options_click_done
+    inc speedLevel
+    INVOKE SetGameSpeed
+    jmp options_click_done
+options_check_reset:
+    cmp ecx, 272
+    jb options_check_back
+    cmp ecx, 326
+    ja options_check_back
+    mov edx, menuLeft
+    add edx, 70
+    cmp eax, edx
+    jb options_click_done
+    add edx, 384
+    cmp eax, edx
+    ja options_click_done
+    INVOKE ResetHighScore
+    jmp options_click_done
+options_check_back:
+    cmp ecx, 344
+    jb options_click_done
+    cmp ecx, 398
+    ja options_click_done
+    mov edx, menuLeft
+    add edx, 70
+    cmp eax, edx
+    jb options_click_done
+    add edx, 384
+    cmp eax, edx
+    ja options_click_done
+    mov gameState, STATE_MENU
+options_click_done:
+    jmp window_invalidate
+; REFRESH THE GUI OFTEN, BUT ADVANCE THE SNAKE ONLY AFTER ITS SPEED INTERVAL.
+window_timer:
+    cmp gameState, STATE_SPLASH
+    jne timer_not_splash
+    INVOKE KillTimer, hwnd, TIMER_ID
+    mov gameState, STATE_MENU
+    jmp window_invalidate
+timer_not_splash:
+    INVOKE UpdateBonusTimer
+    cmp gameState, STATE_PLAYING
+    jne window_invalidate
+    ; REDRAW NEAR 60 HZ, BUT MOVE ONLY ONE CELL PER SELECTED TICK INTERVAL.
+    ; SNAPSHOT OLD CELLS IMMEDIATELY BEFORE MOVEMENT FOR SMOOTH INTERPOLATION.
+    INVOKE GetTickCount
+    mov edx, eax
+    sub eax, lastStep
+    cmp eax, tickMs
+    jb window_invalidate
+    mov lastStep, edx
+    INVOKE SnapshotSnake
+    INVOKE UpdateSnake
+    cmp gameState, STATE_GAMEOVER
+    jne window_invalidate
+    INVOKE KillTimer, hwnd, TIMER_ID
+    jmp window_invalidate
+
+; ROUTE KEYBOARD INPUT FOR MENU SELECTION, OPTIONS, GAMEPLAY, AND PAUSE.
+window_key:
+    mov eax, wParam
+    cmp gameState, STATE_OPTIONS
+    jne key_not_options
+    cmp eax, VK_LEFT
+    je options_slower
+    cmp eax, 'A'
+    je options_slower
+    cmp eax, VK_RIGHT
+    je options_faster
+    cmp eax, 'D'
+    je options_faster
+    cmp eax, 'X'
+    je options_reset_score
+    cmp eax, 27
+    je options_return_menu
+    cmp eax, 'M'
+    je options_return_menu
+    cmp eax, 13
+    je options_return_menu
+    jmp window_invalidate
+options_slower:
+    cmp speedLevel, 1
+    jbe window_invalidate
+    dec speedLevel
+    INVOKE SetGameSpeed
+    jmp window_invalidate
+options_faster:
+    cmp speedLevel, 5
+    jae window_invalidate
+    inc speedLevel
+    INVOKE SetGameSpeed
+    jmp window_invalidate
+options_reset_score:
+    INVOKE ResetHighScore
+    jmp window_invalidate
+options_return_menu:
+    mov gameState, STATE_MENU
+    jmp window_invalidate
+key_not_options:
+    cmp gameState, STATE_MENU
+    jne key_enter
+    cmp eax, 'O'
+    je key_open_options
+    cmp eax, '1'
+    jne key_level_two
+    mov gameLevel, LEVEL_WRAP
+    jmp window_invalidate
+key_level_two:
+    cmp eax, '2'
+    jne key_level_three
+    mov gameLevel, LEVEL_WALL
+    jmp window_invalidate
+key_level_three:
+    cmp eax, '3'
+    jne key_level_four
+    mov gameLevel, LEVEL_PATTERN
+    jmp window_invalidate
+key_level_four:
+    cmp eax, '4'
+    jne key_enter
+    cmp highScore, 50
+    jb window_invalidate
+    mov gameLevel, LEVEL_GOLD
+    jmp window_invalidate
+key_open_options:
+    mov gameState, STATE_OPTIONS
+    jmp window_invalidate
+key_enter:
+    cmp eax, 13
+    je start_or_restart
+    cmp eax, 'R'
+    jne key_return_menu
+    cmp gameState, STATE_GAMEOVER
+    je start_or_restart
+key_return_menu:
+    cmp eax, 'M'
+    jne key_pause
+    cmp gameState, STATE_PAUSED
+    je do_return_menu
+    cmp gameState, STATE_GAMEOVER
+    jne window_invalidate
+do_return_menu:
+    INVOKE KillTimer, hwnd, TIMER_ID
+    mov gameState, STATE_MENU
+    mov turnPending, 0
+    jmp window_invalidate
+key_pause:
+    cmp eax, 'P'
+    je toggle_pause
+    cmp eax, 27
+    jne key_movement
+ toggle_pause:
+    cmp gameState, STATE_PLAYING
+    jne resume_game
+    mov gameState, STATE_PAUSED
+    jmp window_invalidate
+resume_game:
+    cmp gameState, STATE_PAUSED
+    jne window_invalidate
+    mov gameState, STATE_PLAYING
+    INVOKE SnapshotSnake
+    INVOKE GetTickCount
+    mov lastStep, eax
+    jmp window_invalidate
+key_movement:
+    cmp gameState, STATE_PLAYING
+    jne window_invalidate
+    mov eax, wParam
+    cmp eax, VK_UP
+    jne move_key_right
+    mov edx, DIR_UP
+    jmp validate_direction
+move_key_right:
+    cmp eax, VK_RIGHT
+    jne move_key_down
+    mov edx, DIR_RIGHT
+    jmp validate_direction
+move_key_down:
+    cmp eax, VK_DOWN
+    jne move_key_left
+    mov edx, DIR_DOWN
+    jmp validate_direction
+move_key_left:
+    cmp eax, VK_LEFT
+    jne window_invalidate
+    mov edx, DIR_LEFT
+validate_direction:
+    ; OPPOSITE DIRECTIONS DIFFER BY 2 MODULO 4. REJECT REVERSAL AND ONLY ACCEPT
+    ; ONE QUEUED TURN PER MOVEMENT TICK, PREVENTING FAST-KEY SELF-COLLISIONS.
+    mov ecx, queuedDirection
+    mov eax, edx
+    sub eax, ecx
+    and eax, 3
+    cmp eax, 2
+    je window_invalidate
+    cmp turnPending, 0
+    jne window_invalidate
+    mov queuedDirection, edx
+    mov turnPending, 1
+    jmp window_invalidate
+
+start_or_restart:
+    cmp gameState, STATE_MENU
+    je do_start
+    cmp gameState, STATE_GAMEOVER
+    jne window_invalidate
+ do_start:
+    INVOKE InitGame
+    mov gameState, STATE_PLAYING
+    INVOKE GetTickCount
+    mov lastStep, eax
+    INVOKE SetTimer, hwnd, TIMER_ID, FRAME_MS, NULL
+    jmp window_invalidate
+
+window_invalidate:
+    INVOKE InvalidateRect, hwnd, NULL, 0
+    xor eax, eax
+    ret
+WndProc ENDP
+
+END main
